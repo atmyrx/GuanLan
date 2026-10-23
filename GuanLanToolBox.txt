@@ -9,7 +9,7 @@
 本轮生产改造尚未统一验收；下文“批1验收通过”仅指2026-10-14历史版本，不证明当前源码。
 - 真实盘position_add/position_close是人工成交记账，不套用模拟成交时段限制。symbol仍放顶层；数量、价格等业务参数可放params对象，显式零值不再回退成缺省。override放params对象。
 - 买卖可传稳定字符串request_id；同ID不同业务参数拒绝。缺ID不保证请求级去重。失败、超时或committed_needs_reconciliation时先核对账本，不更换ID盲目重试。
-- request_id格式铁律（2026-10-20判例，两发实测学费）：仅[A-Za-z0-9_.:-]、字母数字开头、≤128位。@符号/中文/空格直接ReceiptError拒收——表象为operation_failed无traceback，易误诊为框架故障，实为参数校验。合规示例：xiang.20261019.002911.buy300.11717
+- request_id格式铁律（2026-10-20判例，两发实测学费）：仅[A-Za-z0-9_.:-]、字母数字开头、≤128位。@符号/中文/空格直接ReceiptError拒收——表象为operation_failed无traceback，易误诊为框架故障，实为参数校验。合规示例：demo.20260101.601899.buy200.14.32
 - paper_buy/paper_sell仅在中国时区09:30≤时间<11:30、13:00≤时间<14:57模拟成交；不模拟集合竞价。须交易日历确认开市，源行情年龄≤120秒、未来容差5秒。9:26只能准备采样，不能据此成交。
 - 顺延保留首次触发证据；后续调用满足条件时按该次有效报价执行，不保证自动捕获次日首价。部分卖出保留剩余持仓pending。全平省略shares，显式0、负数或小数不是全平。
 - portfolio_summary/paper_portfolio缺报价时须核对valuation_complete与缺失清单；未知完整估值或盈亏可能为null，不能当作零或真实亏损。
@@ -283,8 +283,8 @@ docker exec tradingagents-backend python -c "import json; f=open('/app/data/anal
 - `override_by`：终裁人（必填）
 - `override_reason`：越闸理由（必填，建议ASCII）
 - 纪律：仅豁免市场判断类闸——Rule 1止损/Rule 3连亏/Rule 4熔断/Rule 5月度总闸不可穿透；OVERRIDE戳自动入reason留档；supervised专用不进自动任务
-- ⚠ 调用形态铁律（M16-2026-09-22判例；2026-10-20修订：10-19改造后dispatcher已双路径取参，基础参数放params对象亦可正常入账——002911实测。混合形态仍为首选，override三键必须放params JSON对象）：
-  首选混合形态：symbol=600674, cost=15.87, ..., params={"override_market": true, "override_by": "xiang", "override_reason": "manual_discretion_YYYYMMDD"}
-  亦可用（2026-10-20实测）：基础参数全放params对象，002911正常入账
+- ⚠ 调用形态铁律（M16-2026-09-22判例；2026-10-20修订：10-19改造后dispatcher已双路径取参，基础参数放params对象亦可正常入账——实盘标的实测。混合形态仍为首选，override三键必须放params JSON对象）：
+  首选混合形态：symbol=600674, cost=15.87, ..., params={"override_market": true, "override_by": "your_name", "override_reason": "manual_discretion_YYYYMMDD"}
+  亦可用（2026-10-20实测）：基础参数全放params对象，实测标的正常入账
   仍禁止：override_market=true顶层k=v → 布尔不达（M13同族：k=v传布尔失效，此条10-20复核仍有效）
 - 同族病灶族谱：batch_screen（M15已修，异步化）/position_add（M16判例在案）/position_close（9/16同招）——"params字符串化后基础参数丢失"待瑶序框架层根治
