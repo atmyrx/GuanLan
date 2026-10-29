@@ -45,6 +45,11 @@
   "capabilities": {
     "invocationCommands": [
       {
+        "commandIdentifier": "position_increase",
+        "description": "[真实盘加仓记账] 仅登记券商确认的新增成交，不向券商下单。symbol顶层六位代码；params必填cost(本次裸成交价，禁止传含费成本)、shares(新增正整数股数，非总股数)、request_id(稳定唯一字符串)。须恰好一条活跃持仓；只扣本次金额及费用，加权更新整体成本，保留原建仓日期和HWM。stop_loss/target可选继承，不允许加仓下移止损。复用风险闸检查合并仓位及组合敞口。override_market/override_budget使用params内JSON布尔值，启用须提供override_by/override_reason；连亏、日熔断、月度闸不可穿透。同ID同参数重放不重复记账，同ID异参数拒绝。失败或提交结果不明时先核账，不换ID盲重试。不得用于重复登记成交或替代错账修复。隔离回归及专属并发和进程恢复测试通过；宿主入口验收未完成。",
+        "example": "tool_name: GuanLan, command: position_increase, symbol: 600000, params: {cost: 10, shares: 100, request_id: demo.increase.001, reason: confirmed_additional_fill}"
+      },
+      {
         "commandIdentifier": "harvest_judgments",
         "description": "[GuanLan 判断账本] 收割日记中的JUDGE判断块入judgments.jsonl账本。幂等: mtime水位线+内容指纹去重, 重复调用零副作用。返回五格收割报告。非零退出或非法报告返回外层status=error；有效报告仍须核对result.exit_code及业务字段。失败或超时不代表账本必然未写入，先核对状态再重试。无参数。",
         "example": "tool_name: GuanLan, command: harvest_judgments (无参数)"

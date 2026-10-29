@@ -44,6 +44,16 @@
 - `watchlist_show`：查看当前自选股列表
 
 ### 持仓管理（v3.3.0+）
+
+#### position_increase（加仓记账）
+- 仅登记券商确认的新增成交，不下单；要求恰好一条活跃持仓。position_add仍拒绝重复建仓。
+- symbol顶层；params必填cost（本次裸成交价，非含费持仓成本）、shares（新增正整数股数，非总股数）、request_id（稳定唯一字符串）。
+- 仅扣新增金额及统一费率引擎计算的费用，加权更新整体成本，保留原建仓日期、entry_reason及HWM。
+- stop_loss/target默认继承；不允许通过加仓下移止损。风险按合并仓位核算，月度组合敞口不重复计旧仓。
+- override_market/override_budget只接受params内JSON布尔值；启用须有override_by/override_reason。连亏、日熔断及月度总闸不可穿透。
+- 同ID同参数返回原回执；同ID异参数拒绝。失败或committed_needs_reconciliation先核账，不换ID盲重试。
+- 返回实际cost/shares、fees/cash_debit/available_cash。不是错账修复入口，禁止对已经登记的成交再次加仓记账。
+- 验收：隔离回归及专属并发、进程恢复测试通过；宿主入口验收未完成。源码及manifest写入不证明宿主元数据已刷新。
 - `position_add`：买入建仓（symbol + cost + shares + stop_loss + target + reason）
   - 自动扣减可用资金（成本×数量+佣金5元）
   - positions内cost自动更新为含佣金摊薄成本（2026-10-20实证：11.717→11.7337=(3515.1+5)/300），trades流水记原始成交价

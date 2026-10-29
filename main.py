@@ -58,7 +58,7 @@ def real_ledger_transaction(func):
         import request_receipts as receipts
         try:
             request_id, digest = None, None
-            if func.__name__ in ("position_add", "position_close"):
+            if func.__name__ in ("position_add", "position_close", "position_increase"):
                 bound = inspect.signature(func).bind(*args, **kwargs)
                 bound.apply_defaults()
                 arguments = dict(bound.arguments)
@@ -74,7 +74,7 @@ def real_ledger_transaction(func):
                         request_id, digest)
                     if previous is not None:
                         return previous
-                if func.__name__ in ("position_add", "position_close"):
+                if func.__name__ in ("position_add", "position_close", "position_increase"):
                     batch = _real_ledger.current_batch()
                     if batch.read_bytes(os.path.basename(ACCOUNT_PATH)) is None:
                         return {
@@ -2395,6 +2395,110 @@ def position_add(symbol, name, cost, shares, stop_loss, target, reason="", overr
     return {"status": "added", "message": f"已添加持仓 {name}({symbol}) 成本{cost} 数量{shares} 止损{stop_loss} 目标{target}", "trades_updated": True}
 
 
+@real_ledger_transaction
+@synchronized_data
+def position_increase(symbol, cost, shares, stop_loss=None, target=None,
+                      reason="", override_market=False, override_budget=False,
+                      override_by=None, override_reason=None, request_id=None):
+    """Book one additional confirmed fill; cost is the RAW fill price."""
+    import math
+    import copy
+    from decimal import Decimal, InvalidOperation
+    import request_receipts as receipts
+    try:
+        if receipts.request_key(request_id) is None:
+            raise ValueError("request_id required")
+        if (not isinstance(symbol, str) or len(symbol) != 6
+                or not symbol.isascii() or not symbol.isdigit()):
+            raise ValueError("invalid symbol")
+        if isinstance(cost, bool) or isinstance(shares, bool):
+            raise ValueError("boolean input")
+        quantity = Decimal(str(shares))
+        if (not quantity.is_finite() or quantity <= 0
+                or quantity != quantity.to_integral_value()):
+            raise ValueError("invalid shares")
+        shares, cost = int(quantity), float(cost)
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError("invalid price")
+        if not isinstance(reason, str):
+            raise ValueError("invalid reason")
+        if not isinstance(override_market, bool) or not isinstance(override_budget, bool):
+            raise ValueError("override flags require JSON booleans")
+    except (ValueError, TypeError, OverflowError, InvalidOperation):
+        return {"status": "error", "error_code": "invalid_increase_input",
+                "message": "加仓须提供稳定request_id、六位代码、裸成交价及正整数股数"}
+    positions = read_positions()
+    matches = [p for p in positions
+               if p["symbol"] == symbol and p["status"] == "active"]
+    if len(matches) != 1:
+        return {"status": "error", "error_code": "increase_position_not_unique",
+                "message": "加仓要求恰好一条活跃持仓；未修改账本"}
+    pos = matches[0]
+    try:
+        stop = pos.get("stop_loss") if stop_loss is None else stop_loss
+        goal = pos.get("target") if target is None else target
+        if isinstance(stop, bool) or isinstance(goal, bool):
+            raise ValueError("boolean risk price")
+        stop, goal = float(stop), float(goal)
+        if any(not math.isfinite(v) or v <= 0 for v in (stop, goal)):
+            raise ValueError("invalid risk price")
+        if stop < pos.get("stop_loss", 0):
+            raise ValueError("stop cannot be lowered during increase")
+        fees = _calc_fees(symbol, cost, shares, "buy")
+        debit = round(cost * shares + fees["total_fee"], 2)
+        total_shares = pos["shares"] + shares
+        basis = pos["cost"] * pos["shares"] + debit
+        merged_cost = round(basis / total_shares, 4)
+        if not math.isfinite(basis) or not math.isfinite(merged_cost):
+            raise ValueError("overflow")
+    except (ValueError, TypeError, OverflowError):
+        return {"status": "error", "error_code": "invalid_increase_risk",
+                "message": "加仓风险参数非法或试图下移止损；未修改账本"}
+    account = read_account()
+    trades = read_trades()
+    override = {}
+    if override_market or override_budget:
+        if (not isinstance(override_by, str) or not override_by.strip()
+                or not isinstance(override_reason, str) or not override_reason.strip()):
+            return {"status": "rejected", "gate": "override_invalid",
+                    "message": "override须有终裁人和明确理由"}
+        override = {"override_market": override_market,
+                    "override_budget": override_budget,
+                    "override_by": override_by, "override_reason": override_reason}
+    ledger = {"trades": trades, "capital": account["total_capital"],
+              "positions": [p for p in positions if p is not pos],
+              "cleared_until": _load_risk_state().get("loss_halt_cleared_until", "")}
+    rejection = _risk_gate_check(symbol, merged_cost, total_shares, stop,
+                                 _load_risk_config(), override=override, ledger=ledger)
+    if rejection is not None:
+        return rejection
+    today = datetime.now().strftime("%Y-%m-%d")
+    old_shares, old_cost = pos["shares"], pos["cost"]
+    event = {"symbol": symbol, "name": pos.get("name", symbol),
+             "action": "buy", "booking_type": "increase",
+             "price": cost, "shares": shares, "date": today,
+             "fees": copy.deepcopy(fees), "cash_debit": debit,
+             "request_id": request_id, "reason": reason}
+    if override:
+        event["override"] = override
+    pos.update({"shares": total_shares, "cost": merged_cost,
+                "stop_loss": stop, "target": goal})
+    # Preserve entry_date, added, entry_reason, HWM and other original metadata.
+    if "atr_stop_loss" in pos:
+        pos["atr_stop_loss"] = max(pos["atr_stop_loss"], stop)
+    trades.append(event)
+    account["available_cash"] = round(account["available_cash"] - debit, 2)
+    account["updated"] = today
+    save_positions(positions)
+    save_trades(trades)
+    save_account(account)
+    return {"status": "increased", "symbol": symbol,
+            "previous_shares": old_shares, "previous_cost": old_cost,
+            "added_shares": shares, "fill_price": cost,
+            "shares": total_shares, "cost": merged_cost,
+            "fees": fees, "cash_debit": debit,
+            "available_cash": account["available_cash"],
+            "stop_loss": stop, "target": goal, "trades_updated": True}
 @real_ledger_transaction
 @synchronized_data
 def position_close(symbol, sell_price, shares=None, reason="", commission=5, request_id=None):
@@ -5162,6 +5266,20 @@ def main():
                 out = {"status": "error", "message": "缺少必要参数: symbol/cost/shares"}
             else:
                 out = {"status": "success", "result": position_add(symbol, p_name, p_cost, p_shares, p_stop, p_target, p_reason, params.get("override_market"), params.get("override_budget"), params.get("override_by"), params.get("override_reason"), request_id=_booking_request_id(params, cmd))}
+
+        elif action == "position_increase":
+            out = {"status": "success", "result": position_increase(
+                symbol,
+                params.get("cost", cmd.get("cost")),
+                params.get("shares", cmd.get("shares")),
+                stop_loss=params.get("stop_loss", cmd.get("stop_loss")),
+                target=params.get("target", cmd.get("target")),
+                reason=params.get("reason", cmd.get("reason", "")),
+                override_market=params.get("override_market", False),
+                override_budget=params.get("override_budget", False),
+                override_by=params.get("override_by"),
+                override_reason=params.get("override_reason"),
+                request_id=_booking_request_id(params, cmd))}
 
         elif action == "position_close":
             p_price = params.get("sell_price", cmd.get("sell_price", 0))
