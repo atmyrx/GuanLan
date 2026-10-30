@@ -4186,6 +4186,7 @@ FRAMEWORK_V4_PARAMS = {
         'E': {'div_min': 3.0, 'pb_pct': 40, 'logic': 'OR'},
     },
     'Q5': {'A': {'debt_max': 60}, 'C': {'rd_ratio_min': 5}, 'D': {'gpm_min': 20}, 'E': {'ocf_min': 0.05}},
+    'screening_contract': 'q5-corrective-v1',
     'min_samples': 250,
     'special': {'医药生物': 'use_PEG'},
 }
@@ -4470,6 +4471,12 @@ def batch_screen(symbols, with_flow=True, with_exemption=False):
                 raise ValueError(f"stock_screen返回非dict: {type(r).__name__}")
             _d = r.get("details", {})  # 键名适配(实弹验证修正): 本体返回PE_TTM/PB/RSI6, 非pe/pb/rsi6
             row["verdict"] = "PASS" if r.get("pass") else "REJECT"
+            safety = r.get("Q5_安全垫") or {}
+            row["q5_state"] = safety.get("state", "UNKNOWN")
+            row["q5_required"] = safety.get("required")
+            row["q5_reasons"] = safety.get("reasons", [])
+            row["screening_contract"] = "q5-corrective-v1"
+            row["warnings"] = list(r.get("warnings") or [])
             row["rejected_by"] = r.get("rejected_by", [])
             row["reason"] = (r.get("reason") or ";".join(r.get("rejected_by", [])[:3]) or "")[:60]  # 34a刀2: reason终审恒有, 此为早退兜底(输出层签字项)
             row["pe"] = _d.get("PE_TTM", _d.get("pe"))
@@ -4762,11 +4769,19 @@ def _get_rd_ratio(symbol):
     row = annual[0] if annual else (rows[0] if rows else None)
     if not row:
         return None
-    rd = float(row.get('rd_exp') or 0)
-    rev = float(row.get('revenue') or 0)
-    if rev > 0:
-        return round(rd / rev * 100, 1)
-    return None
+    import math
+    try:
+        raw_rd, raw_rev = row.get('rd_exp'), row.get('revenue')
+        if (raw_rd is None or raw_rev is None
+                or isinstance(raw_rd, bool) or isinstance(raw_rev, bool)):
+            return None
+        rd, rev = float(raw_rd), float(raw_rev)
+        if not math.isfinite(rd) or not math.isfinite(rev) or rev <= 0:
+            return None
+        ratio = rd / rev * 100
+        return round(ratio, 1) if math.isfinite(ratio) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 def stock_screen(symbol):
     """v4.0 - 五风格组分路由 + 三问 + 禁买清单"""
@@ -4814,14 +4829,26 @@ def stock_screen(symbol):
     fina = _get_fina_indicator_v4(symbol)
     roe = float(fina.get('roe', 0) or 0) if fina else 0
     or_yoy = float(fina.get('or_yoy', 0) or 0) if fina else 0
-    debt_to_assets = float(fina.get('debt_to_assets', 0) or 0) if fina else 0
-    gpm = float(fina.get('grossprofit_margin', 0) or 0) if fina else 0
-    ocf_to_debt = float(fina.get('ocf_to_debt', 0) or 0) if fina else 0
+    def q5_number(value):
+        """Preserve unknowns and observed zero; never accept boolean numbers."""
+        import math
+        try:
+            if value is None or isinstance(value, bool):
+                return None
+            number = float(value)
+            return number if math.isfinite(number) else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    q5_fina = fina if isinstance(fina, dict) else {}
+    debt_to_assets = q5_number(q5_fina.get('debt_to_assets'))
+    gpm = q5_number(q5_fina.get('grossprofit_margin'))
 
     result["details"]["ROE"] = round(roe, 2)
     result["details"]["or_yoy"] = round(or_yoy, 2)
-    result["details"]["debt_to_assets"] = round(debt_to_assets, 2)
-    result["details"]["gpm"] = round(gpm, 2)
+    result["details"]["debt_to_assets"] = (
+        round(debt_to_assets, 2) if debt_to_assets is not None else None)
+    result["details"]["gpm"] = round(gpm, 2) if gpm is not None else None
 
     # report period alignment check (patch 6)
     if fina and basic.get('trade_date') and fina.get('ann_date'):
@@ -5001,44 +5028,61 @@ def stock_screen(symbol):
 
     result["Q3_价格合理"] = {"pass": q3_pass, "reasons": q3_reasons, "details": q3_details}
 
-    # === Q5: safety net (per-style, partial Phase 2) ===
-    q5_pass = True
+    # Q5 corrective contract v1: numeric thresholds unchanged.
+    q5_state = "UNKNOWN"
     q5_reasons = []
+    q5_required = True
+    q5_value = None
     if style_group == 'A':
-        if debt_to_assets > 60:
-            q5_pass = False
-            q5_reasons.append(f"资产负债率{debt_to_assets}%>60%")
+        q5_value = debt_to_assets
+        if q5_value is None or q5_value < 0:
+            q5_reasons.append("[UNKNOWN] 资产负债率缺失或非法，不能确认安全垫")
         else:
-            q5_reasons.append(f"资产负债率{debt_to_assets}%<=60%")
+            q5_state = "PASS" if q5_value <= 60 else "FAIL"
+            q5_reasons.append(
+                f"[{q5_state}] 资产负债率{q5_value}%"
+                + ("<=60%" if q5_state == "PASS" else ">60%"))
     elif style_group == 'B':
-        q5_reasons.append("[Phase2] 拨备覆盖率待接入")
+        # Preserve legacy eligibility; do not disguise unimplemented checks as N/A.
+        q5_required = False
+        q5_reasons.append("[UNKNOWN] 拨备覆盖率检查尚未接入；未验证安全性")
+        result["warnings"].append(
+            "[Q5_UNCOVERED] 金融组安全垫尚未覆盖；本轮不新增银行否决规则")
     elif style_group == 'C':
-        rd_ratio = _get_rd_ratio(symbol)
-        if rd_ratio is None:
-            q5_reasons.append("[数据缺失] 研发费率无法获取")
-        elif rd_ratio < 5:
-            q5_pass = False
-            q5_reasons.append(f"研发费率{rd_ratio}%偏低(<5%)")
+        q5_value = q5_number(_get_rd_ratio(symbol))
+        if q5_value is None:
+            q5_reasons.append("[UNKNOWN] 研发费率缺失或非法")
         else:
-            q5_reasons.append(f"研发费率{rd_ratio}%达标(>=5%)")
+            q5_state = "PASS" if q5_value >= 5 else "FAIL"
+            q5_reasons.append(
+                f"[{q5_state}] 研发费率{q5_value}%"
+                + (">=5%" if q5_state == "PASS" else "<5%"))
     elif style_group == 'D':
-        if 0 < gpm < 20:
-            q5_pass = False
-            q5_reasons.append(f"毛利率{gpm}%偏低(固定阈值20%)[Phase2改行业中位数]")
+        q5_value = gpm
+        if q5_value is None:
+            q5_reasons.append("[UNKNOWN] 毛利率缺失或非法")
         else:
-            q5_reasons.append(f"毛利率{gpm}%达标(固定阈值20%)[Phase2改行业中位数]")
+            q5_state = "PASS" if q5_value >= 20 else "FAIL"
+            q5_reasons.append(
+                f"[{q5_state}] 毛利率{q5_value}%"
+                + (">=20%" if q5_state == "PASS" else "<20%"))
     elif style_group == 'E':
-        ocf_to_or = float(fina.get('ocf_to_or', 0) or 0) if fina else 0
-        ocf_pct = round(ocf_to_or * 100, 1)
-        if ocf_to_or > 0 and ocf_to_or < 0.05:
-            q5_pass = False
-            q5_reasons.append(f"经营现金流/营收{ocf_pct}%偏低(<5%)")
-        elif ocf_to_or == 0:
-            q5_reasons.append("[Phase2] 经营现金流/营收数据缺失")
+        q5_value = q5_number(q5_fina.get('ocf_to_or'))
+        if q5_value is None:
+            q5_reasons.append("[UNKNOWN] 经营现金流/营收缺失或非法")
         else:
-            q5_reasons.append(f"经营现金流/营收{ocf_pct}%达标")
-
-    result["Q5_安全垫"] = {"pass": q5_pass, "reasons": q5_reasons}
+            q5_state = "PASS" if q5_value >= 0.05 else "FAIL"
+            q5_reasons.append(
+                f"[{q5_state}] 经营现金流/营收{q5_value * 100:.4g}%"
+                + (">=5%" if q5_state == "PASS" else "<5%"))
+    else:
+        q5_reasons.append("[UNKNOWN] 未定义的安全垫路由")
+    # Legacy pass is an eligibility flag, NOT proof of safety when required=False.
+    q5_pass = q5_state == "PASS" or not q5_required
+    result["Q5_安全垫"] = {
+        "pass": q5_pass, "state": q5_state, "required": q5_required,
+        "value": q5_value, "reasons": q5_reasons,
+        "contract_version": "q5-corrective-v1"}
 
     # === Q1: trend (simplified original) ===
     q1_pass = True
@@ -5471,7 +5515,7 @@ def main():
                 out = {"status": "error", "message": "symbols为空或格式无效(需六位代码, 逗号分隔或数组)"}
             else:
                 # Version the result contract: never reuse pre-flow-v2 results.
-                _key15 = _h15.md5(("flow-v2-batch-v2|" + "|".join(_symlist) + "|" + str(bool(_wf)) + "|" + str(bool(_we))).encode("utf-8")).hexdigest()[:10]
+                _key15 = _h15.md5(("flow-v2-batch-v3-q5-corrective-v1|" + "|".join(_symlist) + "|" + str(bool(_wf)) + "|" + str(bool(_we))).encode("utf-8")).hexdigest()[:10]
                 _rpath = os.path.join(PLUGIN_DIR, "market_data", "batch_result_" + _key15 + ".json")
                 _res15 = None
                 if os.path.exists(_rpath):
