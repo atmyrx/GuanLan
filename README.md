@@ -1086,14 +1086,14 @@ flowchart LR
 
 以下是可供自行配置的示例，不是安装后自动生效的默认任务。
 
-| 任务 | Cron 示例 | 主要职责 |
-|---|---|---|
-| 开盘补扫 | `33 9 * * 1-5` | 复核开盘后的持仓风险及有效报价 |
-| 盘中异动扫描 | `*/20 9-15 * * 1-5` | 持仓风险、自选异动及有效首买条件复核；仅在授权范围内管理模拟盘 |
-| 尾盘补扫 | `52 14 * * 1-5` | 在收盘前复核关键价位，不能代替正式收盘确认 |
-| 盘后漏斗预热 | `45 20 * * 1-5` | 按需运行 `funnel_daily`，提前生成候选池并检查财务数据刷新状态 |
-| 盘后研究日报 | `5 21 * * 1-5` | 核验收盘数据、读取候选池、复核持仓并形成下一交易日研究清单 |
-| 月度复盘 | `0 20 1 * *` | 上一自然月交易统计、账务检查、模拟对照、概率校准和改进提案 |
+| 任务 | Cron 示例 | 提示词模板 | 主要职责 |
+|---|---|---|---|
+| 开盘补扫 | `33 9 * * 1-5` | [盘中扫描模板](./docs/task_templates/intraday_scan_template.md) | 复核开盘后的持仓风险及有效报价（与主扫共用 R7） |
+| 盘中异动扫描 | `*/20 9-15 * * 1-5` | [盘中扫描模板](./docs/task_templates/intraday_scan_template.md) | 持仓风险、自选异动及有效首买条件复核；仅在授权范围内管理模拟盘 |
+| 尾盘补扫 | `52 14 * * 1-5` | [盘中扫描模板](./docs/task_templates/intraday_scan_template.md) | 在收盘前复核关键价位，不能代替正式收盘确认（与主扫共用 R7） |
+| 盘后漏斗预热 | `45 20 * * 1-5` | [漏斗预热模板](./docs/task_templates/funnel_preheat_template.md) | 按需运行 `funnel_daily`，提前生成候选池并检查财务数据刷新状态 |
+| 盘后研究日报 | `5 21 * * 1-5` | [盘后日报模板](./docs/task_templates/daily_report_template.md) | 核验收盘数据、读取候选池、复核持仓并形成下一交易日研究清单（R6.3） |
+| 月度复盘 | `0 20 1 * *` | [月度复盘模板](./docs/task_templates/monthly_review_template.md) | 上一自然月交易统计、账务检查、模拟对照、概率校准和改进提案（R6） |
 
 示例按北京时间设计。实际部署前请核对任务中心使用的时区、Cron 语法、临时会话设置、运行时限及工具权限。
 
@@ -1122,7 +1122,7 @@ flowchart LR
 
 #### 配一份能从空账户开始用的日报
 
-[模板说明](./docs/task_templates/README.md) · [盘后日报提示词](./docs/task_templates/daily_report_template.md)
+[模板说明](./docs/task_templates/README.md) · [盘中扫描（含开/尾盘补扫）](./docs/task_templates/intraday_scan_template.md) · [盘后漏斗预热](./docs/task_templates/funnel_preheat_template.md) · [盘后日报](./docs/task_templates/daily_report_template.md) · [月度复盘](./docs/task_templates/monthly_review_template.md)
 
 先手动试跑。确认交易日已收盘后，按顺序调用以下两项，将示例日期替换为实际报告日：
 
