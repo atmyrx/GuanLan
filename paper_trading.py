@@ -18,6 +18,41 @@ import request_receipts as _receipts
 
 _ACTIVE_BATCH = ContextVar("paper_active_batch", default=None)
 
+PAPER_HOST_KEYS = (
+    "DATA_LOCK",
+    "_tushare_api",
+    "_load_risk_config",
+    "_calc_fees",
+    "_risk_gate_check",
+    "_get_name",
+    "get_realtime_quote",
+    "read_positions",
+)
+
+
+class PaperHost(dict):
+    """Explicit 8-key host contract replacing raw main.py globals()."""
+
+    def __init__(self, **bindings):
+        missing = [k for k in PAPER_HOST_KEYS if k not in bindings]
+        if missing:
+            raise TypeError(f"PaperHost missing required host bindings: {', '.join(missing)}")
+        extra = [k for k in bindings if k not in PAPER_HOST_KEYS]
+        if extra:
+            raise TypeError(f"PaperHost received unexpected host bindings: {', '.join(extra)}")
+        super().__init__(bindings)
+
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def _readonly(self, *args, **kwargs):
+        raise TypeError("PaperHost bindings are read-only")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = _readonly
+
 def _batch_target(path):
     batch = _ACTIVE_BATCH.get()
     if batch is None:
@@ -415,7 +450,8 @@ def _t1_sellable(pos, host):
 
 def _upsert_position(positions, pos, host):
     for i, p in enumerate(positions):
-        if p.get("symbol") == pos.get("symbol") and p.get("entry_date") == pos.get("entry_date"):
+        if p is pos or (pos.get("position_id") is not None
+                        and p.get("position_id") == pos["position_id"]):
             positions[i] = pos
             break
     else:
@@ -443,8 +479,12 @@ def _paper_buy(params, symbol, cmd, host):
     stop_loss = params.get("stop_loss", cmd.get("stop_loss"))
     target = params.get("target", cmd.get("target"))
     reason = params.get("reason") or cmd.get("reason", "")
-    override_market = params.get("override_market") or cmd.get("override_market")
-    override_budget = params.get("override_budget") or cmd.get("override_budget")
+    override_market = params.get("override_market", cmd.get("override_market"))
+    override_budget = params.get("override_budget", cmd.get("override_budget"))
+    if any(value is not None and type(value) is not bool
+           for value in (override_market, override_budget)):
+        return {"status": "error", "error_code": "invalid_override_type",
+                "message": "override_market/override_budget 须为 JSON 布尔值"}
     override_by = params.get("override_by") or cmd.get("override_by", "")
     override_reason = params.get("override_reason") or cmd.get("override_reason", "")
     conviction = params.get("conviction", cmd.get("conviction"))
@@ -474,6 +514,25 @@ def _paper_buy(params, symbol, cmd, host):
         return {"status": "error", "message": "%s组intent须=%s (§2.5联动)" % (group, GROUP_INTENT[group])}
     if shares <= 0 or shares % 100 != 0:
         return {"status": "error", "message": "买入须整手(100股整数倍), 当前%d股 (制度等价§2.6)" % shares}
+    control_proposal = None
+    if group == "ctrl_b":
+        from datetime import timezone
+        from weekly_baseline import verified_control_proposal
+        try:
+            control_day = datetime.now(timezone(timedelta(hours=8))).date()
+            if (shares != 100 or override_market or override_budget
+                    or conviction not in (None, "")
+                    or any(k in cmd and cmd[k] != params.get(k) for k in (
+                        "group", "intent", "shares", "stop_loss", "target",
+                        "reason", "expectation", "proposal_id", "conviction",
+                        "override_market", "override_budget", "judgment_id"))):
+                raise ValueError("invalid control order")
+            control_proposal = verified_control_proposal(
+                Path(P_ACCOUNT).parent, symbol, params, today=control_day)
+        except (ValueError, TypeError, KeyError, OSError, ArithmeticError):
+            return {"status": "error", "error_code": "control_proposal_unverified",
+                    "retry_safe": False,
+                    "message": "对照组须使用本周当日有效原始提案及一手参数；未提交模拟成交"}
     # --- override四键校验(M16真盘镜像main.L1880-1888, 拒得早零网络; b337) ---
     _ov_p = {}
     if override_market or override_budget:
@@ -542,6 +601,17 @@ def _paper_buy(params, symbol, cmd, host):
         reason = (reason or "") + " [OVERRIDE:%s: %s]" % (_ov_p["override_by"], _ov_p["override_reason"])
     # --- 资金(1手超预算应换替补, 禁特批——v1.4整手规则) ---
     fees = host["_calc_fees"](symbol, px, shares, "buy")
+    if control_proposal is not None:
+        from weekly_baseline import check_control_execution
+        control_issue = check_control_execution(
+            control_proposal, quote, fees.get("total_fee"))
+        if (control_issue is None
+                and confirmed_day != control_day.strftime("%Y%m%d")):
+            control_issue = "control_session_changed"
+        if control_issue is not None:
+            return {"status": "error", "error_code": control_issue,
+                    "retry_safe": False,
+                    "message": "对照组实际价格、标的或含费预算不符合原提案；未成交"}
     cost_total = round(px * shares + fees["total_fee"], 2)
     acct = read_paper_account()
     if float(acct.get("available_cash", 0)) < cost_total:
@@ -568,6 +638,8 @@ def _paper_buy(params, symbol, cmd, host):
             "decision": {"group": group, "intent": intent, "expectation": expectation, "reason": reason,
                          "conviction": conviction, "shares": shares,
                          "stop_loss": float(stop_loss), "target": float(target)}}
+    if control_proposal is not None:
+        snap["control_proposal"] = control_proposal
     os.makedirs(P_SNAPDIR, exist_ok=True)
     import uuid
     snap_fname = "%s_%s_%s.json" % (
@@ -578,27 +650,63 @@ def _paper_buy(params, symbol, cmd, host):
         return {"status": "error", "error_code": "snapshot_persistence_failed",
                 "message": "快照落盘失败；未提交记账，请核对存储状态"}
     # --- 写账 ---
-    actual_cost = round((px * shares + fees["total_fee"]) / shares, 4)
-    positions.append({"symbol": symbol, "name": quote.get("名称") or host["_get_name"](symbol) or symbol,
+    from decision_audit import ensure_position_id, judgment_link
+
+    requested_judgment = params.get("judgment_id")
+    auto_judgment_id = (
+        "paper:" + snap_fname.rsplit("_", 1)[-1].removesuffix(".json")
+        if requested_judgment is None and conviction not in (None, "") else None)
+    if auto_judgment_id is not None:
+        link = {"judgment_id": auto_judgment_id, "judgment_link_status": "linked",
+                "timing_class": "unverified"}
+    else:
+        link = judgment_link(Path(P_JUDGMENTS).parent, "paper", symbol,
+                             requested_judgment)
+
+    # The amount actually posted to cash is the basis of a new paper position.
+    debit_amount = Decimal(str(cost_total))
+    if (not debit_amount.is_finite() or debit_amount <= 0
+            or debit_amount != debit_amount.quantize(Decimal("0.01"))):
+        raise ValueError("invalid paper purchase debit")
+    basis_cents = int(debit_amount * 100)
+    actual_cost = round(float(debit_amount / shares), 4)
+    opened = {"symbol": symbol, "name": quote.get("名称") or host["_get_name"](symbol) or symbol,
                       "cost": actual_cost, "shares": int(shares), "stop_loss": float(stop_loss),
                       "target": float(target), "entry_date": today, "added": today,
                       "entry_reason": reason, "group": group, "intent": intent,
                       "expectation": expectation, "snapshot": snap_fname, "status": "active",
-                      "gate_opinions": gate_opinions})
+                      "gate_opinions": gate_opinions}
+    opened["cost_basis_cents"] = basis_cents
+    opened["basis_source"] = "cash_debits_v1"
+    if control_proposal is not None:
+        opened["control_proposal_id"] = params["proposal_id"]
+        opened["control_reference_price"] = control_proposal["reference_price"]
+    position_id = ensure_position_id(opened, "paper")
+    # One execution ID per new booking, never per holding or receipt replay.
+    from uuid import uuid4
+    event_id = "evt.paper." + uuid4().hex
+    opened.update(link)
+    positions.append(opened)
     save_paper_positions(positions, host)
     append_paper_trade({"symbol": symbol, "action": "buy", "price": px, "shares": int(shares),
+                        "position_id": position_id,
                         "date": today, "group": group, "intent": intent, "fees": fees,
                         "snapshot": snap_fname, "reason": reason,
-                        "gate_opinions": gate_opinions}, host)
+                        "initial_stop_loss": float(stop_loss), "cash_debit": cost_total,
+                        **({"control_proposal_id": params["proposal_id"],
+                            "control_reference_price": control_proposal["reference_price"]}
+                           if control_proposal is not None else {}),
+                        "gate_opinions": gate_opinions, **link,
+                        "event_id": event_id}, host)
     acct["available_cash"] = round(float(acct.get("available_cash", 0)) - cost_total, 2)
     acct["updated"] = today
     save_paper_account(acct, host)
     # --- judgments行(§3.1行为5: conviction带->judgments, model_version=paper-v0, evidence=快照指针) ---
     jd = None
-    if conviction not in (None, ""):
+    if auto_judgment_id is not None:
         try:
             jd = {"timestamp": datetime.now().isoformat(timespec="seconds"), "symbol": symbol,
-                  "judgment_id": "paper:" + snap_fname.rsplit("_", 1)[-1].removesuffix(".json"),
+                  "judgment_id": auto_judgment_id,
                   "direction": "up", "probability": float(conviction),
                   "time_window_end": (date.today() + timedelta(days=MAX_HOLD_NATURAL_DAYS)).isoformat(),
                   "stop_loss": float(stop_loss), "state": "paper_%s" % group,
@@ -617,7 +725,9 @@ def _paper_buy(params, symbol, cmd, host):
         warn = "paper可用资金已低于总资本50%%(%.2f/%.2f), 耗尽监控 (Q2)" % (float(acct["available_cash"]), float(acct["paper_capital"]))
     return {"status": "added", "symbol": symbol, "price": px, "shares": shares,
             "cost_diluted": actual_cost, "fees": fees, "snapshot": snap_fname,
-            "judgment": jd, "capital_warning": warn, "gate_opinions": gate_opinions,
+            "position_id": position_id,
+            "judgment": jd, **link, "event_id": event_id,
+            "capital_warning": warn, "gate_opinions": gate_opinions,
             "message": "paper买入 %s @%.2f x%d 组=%s intent=%s%s" % (
                 symbol, px, shares, group, intent,
                 " [闸门附注: %s条判断闸意见留证, 架构裁决v1.6]" % len(gate_opinions) if gate_opinions else "")}
@@ -643,12 +753,20 @@ def _paper_sell(params, symbol, cmd, host):
     if not symbol or intent not in SELL_INTENTS:
         return {"status": "error", "message": "缺少symbol或intent不在sell枚举(%s) §2.5" % sorted(SELL_INTENTS)}
     positions = read_paper_positions()
-    pos = next((p for p in positions if p["symbol"] == symbol and p.get("status") == "active"), None)
-    if pos is None:
+    matches = [p for p in positions
+               if p["symbol"] == symbol and p.get("status") == "active"]
+    if not matches:
         return {"status": "error", "message": "%s无活跃paper持仓" % symbol}
-    close_shares = int(shares_req) if shares_provided else int(pos["shares"])
-    if close_shares > int(pos["shares"]):
-        close_shares = int(pos["shares"])
+    if len(matches) != 1:
+        return {"status": "error", "error_code": "position_not_unique",
+                "message": "同一证券存在多条活跃模拟持仓，停止卖出并核对"}
+    pos = matches[0]
+    held_before = int(pos["shares"])
+    close_shares = int(shares_req) if shares_provided else held_before
+    if close_shares > held_before:
+        return {"status": "error", "error_code": "shares_conflict",
+                "requested_shares": close_shares, "held_shares": held_before,
+                "message": "模拟卖出数量超过实际持仓，不自动截为全平"}
     if close_shares <= 0:
         return {"status": "error", "message": "卖出数量无效(%s)" % shares_req}
     # Preserve the first trigger across repeated calls and locked-limit days.
@@ -715,33 +833,127 @@ def _paper_sell(params, symbol, cmd, host):
     fees = host["_calc_fees"](symbol, px, close_shares, "sell")
     raw_amount = round(px * close_shares, 2)
     return_total = round(raw_amount - fees["total_fee"], 2)
-    cost_basis = round(float(pos["cost"]) * close_shares, 2)
-    pnl = round(return_total - cost_basis, 2)
+    from booking_core import allocate_sale_basis
+    sold_cents, remaining_cents = allocate_sale_basis(pos, close_shares)
+    basis_source = pos.get("basis_source", "legacy_unit_estimate_v1")
+    cost_basis = sold_cents / 100
+    pnl = float(Decimal(str(return_total)) - Decimal(sold_cents) / 100)
+    remaining_shares = held_before - close_shares
+    fully_closed = remaining_shares == 0
     acct = read_paper_account()
     acct["available_cash"] = round(float(acct.get("available_cash", 0)) + return_total, 2)
     acct["updated"] = today
     save_paper_account(acct, host)  # paper_capital初始锚不动(Q2不重置), 累计已实现月报从trades聚合
+    from decision_audit import ensure_position_id, judgment_link
+
+    tracking_started = pos.get("position_id") is None
+    position_id = ensure_position_id(pos, "paper")
+    link = judgment_link(Path(P_JUDGMENTS).parent, "paper", symbol, params.get("judgment_id"))
+    # Rejected and deferred requests return before this execution branch.
+    from uuid import uuid4
+    event_id = "evt.paper." + uuid4().hex
     trade_row = {"symbol": symbol, "action": "sell", "price": px, "shares": close_shares,
+                 "position_id": position_id,
                  "date": today, "intent": intent, "reason": reason, "fees": fees, "pnl": pnl,
-                 "group": pos.get("group", ""), "entry_date": pos.get("entry_date")}
+                 "group": pos.get("group", ""), "entry_date": pos.get("entry_date"), **link}
+    trade_row.update(
+        event_id=event_id,
+        cash_credit=return_total, allocated_cost_cents=sold_cents,
+        remaining_cost_cents=remaining_cents, basis_source=basis_source,
+        shares_before=held_before, remaining_shares=remaining_shares,
+        position_closed=fully_closed)
+    if tracking_started:
+        trade_row["tracking_started_here"] = True
     if exec_meta:
         trade_row.update(exec_meta)
         if close_shares >= int(pos["shares"]):
             pos.pop("pending_action", None)
     append_paper_trade(trade_row, host)
-    if close_shares >= int(pos["shares"]):
+    pos.update(cost_basis_cents=remaining_cents, basis_source=basis_source)
+    if fully_closed:
         pos["status"] = "closed"
         pos["closed_date"] = today
         pos["exit_price"] = px
         pos["pnl"] = pnl
     else:
-        pos["shares"] = int(pos["shares"]) - close_shares  # cost字段不动(#36a)
+        pos["shares"] = remaining_shares
     _upsert_position(positions, pos, host)
+    # Leave the legacy execution status intact for existing consumers.
+    # The explicit position fields, not status, describe remaining inventory.
     return {"status": "closed", "symbol": symbol, "price": px, "shares": close_shares,
+            "sold_shares": close_shares, "shares_before": held_before,
+            "remaining_shares": remaining_shares, "position_closed": fully_closed,
+            "position_status": "closed" if fully_closed else "active",
+            "sale_kind": "full_close" if fully_closed else "partial_close",
+            "cash_credit": return_total, "allocated_cost_cents": sold_cents,
+            "remaining_cost_cents": remaining_cents, "basis_source": basis_source,
             "pnl": pnl, "fees": fees, "intent": intent, "exec": exec_meta,
-            "message": "paper卖出 %s @%.2f x%d pnl=%.2f intent=%s%s" % (symbol, px, close_shares, pnl, intent, " [顺延执行exec_delayed]" if exec_meta else "")}
+            "position_id": position_id, "review_required": fully_closed, **link,
+            "event_id": event_id,
+            "message": ("paper卖出 %s @%.2f x%d pnl=%.2f intent=%s；%s，剩余%d股%s"
+                        % (symbol, px, close_shares, pnl, intent,
+                           "整仓已平" if fully_closed else "部分卖出",
+                           remaining_shares, " [顺延执行exec_delayed]" if exec_meta else ""))}
+
+def _paper_update(params, symbol, cmd, host):
+    """Change paper risk parameters without a quote, order, or cash movement."""
+    from decision_audit import ensure_position_id, judgment_link
+
+    positions = read_paper_positions()
+    active = [p for p in positions
+              if p.get("symbol") == symbol and p.get("status") == "active"]
+    if len(active) != 1:
+        return {"status": "error", "message": "模拟盘调参要求恰好一条活跃持仓"}
+    reason = params.get("reason")
+    reason_code = params.get("reason_code")
+    if (reason_code not in ("trail_stop", "target_adjust", "logic_tighten")
+            or not isinstance(reason, str) or not reason.strip() or len(reason) > 2000):
+        return {"status": "error", "message": "须提供有效的调参原因与原因类型"}
+    pos = active[0]
+    keys = ("stop_loss", "target")
+    updates = {key: params[key] for key in keys if key in params}
+    try:
+        if not updates or any(
+                type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                for value in updates.values()):
+            raise ValueError("invalid price")
+    except (ValueError, OverflowError):
+        return {"status": "error", "message": "至少提供一个有效的止损或目标价"}
+    if "stop_loss" in updates and updates["stop_loss"] < pos["stop_loss"]:
+        return {"status": "error", "error_code": "stop_cannot_be_lowered",
+                "message": "模拟盘止损不能下移，未修改持仓"}
+    if all(pos.get(key) == value for key, value in updates.items()):
+        return {"status": "unchanged", "position_id": pos.get("position_id")}
+    version = pos.get("risk_version", 0)
+    if type(version) is not int or version < 0:
+        return {"status": "error", "message": "持仓风控版本异常，未修改持仓"}
+    from datetime import timezone
+    from uuid import uuid4
+
+    before = {key: pos.get(key) for key in keys}
+    before["risk_version"] = version
+    tracking_started = pos.get("position_id") is None
+    position_id = ensure_position_id(pos, "paper")
+    pos.update(updates, risk_version=version + 1)
+    stamp = datetime.now(timezone(timedelta(hours=8)))
+    event = {
+        "action": "update_params", "event_id": "evt.paper." + uuid4().hex,
+        "symbol": symbol, "position_id": position_id,
+        "date": stamp.date().isoformat(), "recorded_at": stamp.isoformat(),
+        "reason_code": reason_code, "reason": reason.strip(),
+        "tracking_started_here": tracking_started,
+        "before": before, "after": {key: pos[key] for key in (*keys, "risk_version")},
+        **judgment_link(Path(P_JUDGMENTS).parent, "paper", symbol,
+                        params.get("judgment_id"), executed_at=stamp.isoformat()),
+    }
+    _upsert_position(positions, pos, host)
+    append_paper_trade(event, host)
+    return {"status": "updated", "position_id": position_id, "event": event}
+
 
 def _paper_portfolio(params, symbol, cmd, host):
+    from booking_core import position_basis
+    from paper_reconcile import reconcile_paper
     positions = read_paper_positions()
     acct = read_paper_account()
     actives = [p for p in positions if p.get("status") == "active"]
@@ -761,7 +973,12 @@ def _paper_portfolio(params, symbol, cmd, host):
             px = 0
         rows.append({"symbol": p["symbol"], "name": p.get("name"), "group": p.get("group"),
                      "cost": p.get("cost"), "shares": p.get("shares"), "price": px,
-                     "unrealized_pnl": (round((px - float(p["cost"])) * int(p["shares"]), 2) if px > 0 else None),
+                     "position_id": p.get("position_id"),
+                     "basis_source": p.get("basis_source", "legacy_unit_estimate_v1"),
+                     "cost_value": float(round(position_basis(p), 2)),
+                     "unrealized_pnl": (float(round(
+                         Decimal(str(px)) * p["shares"] - position_basis(p), 2))
+                         if px > 0 else None),
                      "to_stop_pct": (round((float(p["stop_loss"]) / px - 1) * 100, 2) if px > 0 else None),
                      "to_target_pct": (round((float(p["target"]) / px - 1) * 100, 2) if px > 0 else None),
                      "stop_loss": p.get("stop_loss"), "target": p.get("target"),
@@ -776,7 +993,8 @@ def _paper_portfolio(params, symbol, cmd, host):
         g = p.get("group", "?")
         grp.setdefault(g, {"count": 0, "cost": 0.0})
         grp[g]["count"] += 1
-        grp[g]["cost"] = round(grp[g]["cost"] + float(p.get("cost", 0)) * int(p.get("shares", 0)), 2)
+        grp[g]["cost"] = float(round(
+            Decimal(str(grp[g]["cost"])) + position_basis(p), 2))
     trades = read_paper_trades()
     realized = round(sum(float(t.get("pnl", 0)) for t in trades if t.get("action") == "sell"), 2)
     real_actives = [p for p in host["read_positions"]() if p.get("status") == "active"]
@@ -785,8 +1003,20 @@ def _paper_portfolio(params, symbol, cmd, host):
     missing_quotes = [r["symbol"] for r in rows if not r["quote_available"]]
     known_unrealized = round(sum(r["unrealized_pnl"] for r in rows
                                  if r["unrealized_pnl"] is not None), 2)
+    reconciliation = reconcile_paper(acct, positions, trades)
+    inventory_verified = (
+        reconciliation.get("status") in ("PASS", "WARN")
+        and not reconciliation.get("quantity_issues")
+        and reconciliation.get("cash_replay_complete") is True)
     return {"paper_capital": acct.get("paper_capital"), "available_cash": acct.get("available_cash"),
             "realized_total": realized,
+            "ledger_reconciliation": reconciliation,
+            "inventory_verified": inventory_verified,
+            "performance_verified": (
+                reconciliation.get("performance_verified") is True and not missing_quotes),
+            "valuation_scope": "recorded_active_positions_only",
+            "ledger_warning": (None if reconciliation.get("status") == "PASS"
+                               else "模拟账本一致性或精度待核，当前估值只覆盖在册活跃仓，不用于完整策略评价"),
             "valuation_complete": not missing_quotes,
             "missing_quotes": missing_quotes,
             "unrealized_known_total": known_unrealized,
@@ -810,6 +1040,8 @@ def _paper_request_identity(action, params, symbol, cmd):
         raise _receipts.ReceiptError("request_id fields disagree")
     key = _receipts.request_key(left if left is not None else right)
     if key is None:
+        if action == "paper_update":
+            raise _receipts.ReceiptError("paper_update requires request_id")
         return None, None
     arguments = {"symbol": symbol}
     if action == "paper_buy":
@@ -820,29 +1052,44 @@ def _paper_request_identity(action, params, symbol, cmd):
             "override_by": "", "override_reason": "",
         }
         for field, default in defaults.items():
-            if field in ("stop_loss", "target"):
+            if field in ("stop_loss", "target", "override_market", "override_budget"):
                 arguments[field] = params.get(field, cmd.get(field, default))
             else:
                 arguments[field] = params.get(field) or cmd.get(field, default)
         for field in ("shares", "conviction"):
             arguments[field] = params.get(field, cmd.get(field))
+        if "proposal_id" in params or "proposal_id" in cmd:
+            arguments["proposal_id"] = params.get("proposal_id", cmd.get("proposal_id"))
+            if arguments.get("group") == "ctrl_b":
+                for field in ("stop_loss", "target"):
+                    value = arguments.get(field)
+                    if type(value) in (int, float) and math.isfinite(value):
+                        arguments[field] = float(value)
     elif action == "paper_sell":
         arguments["intent"] = params.get("intent") or cmd.get("intent", "")
         arguments["reason"] = params.get("reason") or cmd.get("reason", "")
         arguments["shares_provided"] = "shares" in params or "shares" in cmd
         arguments["shares"] = (
             params["shares"] if "shares" in params else cmd.get("shares"))
+    elif action == "paper_update":
+        arguments.update({field: params[field] for field in
+                          ("stop_loss", "target", "reason_code", "reason") if field in params})
     else:
-        raise _receipts.ReceiptError("request_id requires a booking command")
+        raise _receipts.ReceiptError("request_id requires a booking or update command")
+    if params.get("judgment_id") is not None:
+        arguments["judgment_id"] = params["judgment_id"]
     return key, _receipts.fingerprint(action, arguments)
 
 def handle(action, params, symbol, cmd, host=None):
     if host is None:
         return {"status": "error", "message": "host未注入"}
     try:
+        if action == "paper_sample_weekly":
+            from weekly_baseline import issue_weekly
+            return issue_weekly(Path(P_ACCOUNT).parent, params, host, _check_market_rules)
         handlers = {
             "paper_buy": _paper_buy, "paper_sell": _paper_sell,
-            "paper_portfolio": _paper_portfolio,
+            "paper_portfolio": _paper_portfolio, "paper_update": _paper_update,
         }
         if action not in handlers:
             return {"status": "error", "message": "未知paper命令"}

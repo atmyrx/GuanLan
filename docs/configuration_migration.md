@@ -1,13 +1,13 @@
 # GuanLan 配置化迁移（2026-10-19）
 
 ## 手工填写生产密钥
-编辑 `<GuanLan插件目录>\config.env`：
+编辑 `<VCPToolBox>/Plugin/GuanLan/config.env`：
 将 `TUSHARE_TOKEN=` 的等号后填写有效Token，保存为UTF-8。
 不要发送到聊天、不要修改main.py、不要提交或打包私有config.env。
 该文件是明文私有配置，不是本次实现的加密存储。
 
 生产实际佣金配置：
-BROKER_COMMISSION_STOCK=0.00025
+BROKER_COMMISSION_STOCK=0.0002854
 BROKER_COMMISSION_ETF=0.00025
 BROKER_MIN_COMMISSION=5
 

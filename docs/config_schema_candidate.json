@@ -5,7 +5,7 @@
   },
   "BROKER_COMMISSION_STOCK": {
     "type": "string",
-    "description": "股票佣金率；未配置时保持0.00025，由Python验证有限值与范围"
+    "description": "股票佣金率；未配置时保持0.0002854，由Python验证有限值与范围"
   },
   "BROKER_COMMISSION_ETF": {
     "type": "string",

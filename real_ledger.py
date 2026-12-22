@@ -12,8 +12,19 @@ from pathlib import Path
 from ledger_batch import LedgerBatch
 from ledger_recovery import RecoveryStore, RecoveryError
 
+REAL_LIFECYCLE_NAME = "real_lifecycle.jsonl"
+
+
 class RealRecoveryStore(RecoveryStore):
     JOURNAL = ".real-ledger-recovery.json"
+
+    def __init__(self, root, allowed_names):
+        names = frozenset(allowed_names)
+        # Only expand the canonical real-book scope. Existing three-file
+        # journals are still valid subsets; unrelated stores stay unchanged.
+        if {"positions.json", "trades.json", "account.json"} <= names:
+            names = names | {REAL_LIFECYCLE_NAME}
+        super().__init__(root, names)
 
 _ACTIVE = ContextVar("real_ledger_batch", default=None)
 
@@ -44,13 +55,13 @@ def access(paths, lock):
             or any(p.parent.resolve() != root for p in targets)):
         raise RecoveryError("real ledgers require distinct names in one root")
     with lock:
+        store = RealRecoveryStore(root, names)
         existing = current_batch()
         if existing is not None:
-            if existing.store.root != root or existing.store.allowed != frozenset(names):
+            if existing.store.root != store.root or existing.store.allowed != store.allowed:
                 raise RecoveryError("nested real transaction scope differs")
             yield existing
             return
-        store = RealRecoveryStore(root, names)
         store.recover()
         batch = LedgerBatch(store)
         token = _ACTIVE.set(batch)
@@ -73,3 +84,20 @@ def write_json(path, value):
     if batch is None:
         raise RecoveryError("real ledger write outside guarded access")
     batch.stage_json(_target(batch, path), value)
+
+def stage_booking(plan, *, writers):
+    """Stage all booking participants in the existing transaction, never commit.
+
+    Writers are trusted document adapters, not arbitrary user parameters.
+    The legacy positions wrapper and importer metadata remain compatible.
+    Exceptions must propagate out of access() to discard all staged changes.
+    """
+    if current_batch() is None:
+        raise RecoveryError("booking staging outside guarded access")
+    keys = ("positions", "trades", "account")
+    if (not isinstance(plan, dict) or not isinstance(writers, dict)
+            or set(writers) != set(keys)
+            or any(key not in plan or not callable(writers[key]) for key in keys)):
+        raise RecoveryError("complete booking plan and writers required")
+    for key in keys:
+        writers[key](plan[key])

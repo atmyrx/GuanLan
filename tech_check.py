@@ -26,34 +26,62 @@ BASE = Path(__file__).parent
 DATA_DIR = BASE / "market_data"
 MA_FAST, MA_SLOW = 20, 60
 
-def load_matrix(until_date):
-    """全部 kline 日期 <= until_date 升序. 返回 (dates_used, {ts_code: [(date, close, factor)]}).
-    inner join: 股票须当日有行情(daily)且有因子(adj_factor), 缺任一该日不入序列."""
-    d_files = sorted(DATA_DIR.glob("kline_daily_*.json"))
+def load_matrix(until_date, max_days=75):
+    """最近 max_days 个 kline 日期 <= until_date 升序. 返回 (dates_used, {ts_code: [(date, close, factor, vol)]}).
+    inner join: 股票须当日有行情(daily)且有因子(adj_factor), 缺任一该日不入序列.
+    当 daily 含 pre_close 时，以首个有效样本的 adj_factor 为基线，后续按交易所 pre_close/prev_close
+    动态累乘真实除权因子，免疫 Tushare 2026-11-23 adj_factor 历史重算断崖；无 pre_close 的合成夹具回退原 adj_factor."""
+    import math
+    from kline_archive import days, read_pair
+    def _pos_num(v):
+        return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+    candidate_days = [d for d in days(DATA_DIR) if d <= until_date]
+    if max_days is not None and len(candidate_days) > max_days:
+        candidate_days = candidate_days[-max_days:]
     dates_used, series = [], {}
-    for fd in d_files:
-        d = fd.stem.split("_")[-1]
-        if d > until_date:
-            continue
-        fa = DATA_DIR / f"kline_adj_{d}.json"
-        if not fa.exists():
-            continue  # 配对不齐的日期整体跳过 (该日不可计算, 诚实)
-        jd = json.loads(fd.read_text(encoding='utf-8'))
-        ja = json.loads(fa.read_text(encoding='utf-8'))
+    last_raw, cum_cf = {}, {}
+    for d in candidate_days:
+        jd, ja = read_pair(DATA_DIR, d)
+        if jd is None or ja is None:
+            continue  # Missing pair: never manufacture an observation.
         di = {k: i for i, k in enumerate(jd.get('fields', []))}
         ai = {k: i for i, k in enumerate(ja.get('fields', []))}
-        closes = {it[di['ts_code']]: it[di['close']] for it in jd.get('items', [])
-                  if it[di['close']] is not None}
+        has_pc = 'pre_close' in di
+        has_vol = 'vol' in di
+        closes, pre_closes, vols_today = {}, {}, {}
+        for it in jd.get('items', []):
+            code = it[di['ts_code']]
+            c_val = it[di['close']]
+            if c_val is not None:
+                closes[code] = c_val
+            if has_pc and it[di['pre_close']] is not None:
+                pre_closes[code] = it[di['pre_close']]
+            if has_vol and it[di['vol']] is not None:
+                vols_today[code] = it[di['vol']]
         factors = {it[ai['ts_code']]: it[ai['adj_factor']] for it in ja.get('items', [])
                    if it[ai['adj_factor']] is not None}
-        vols_today = {it[di['ts_code']]: it[di['vol']] for it in jd.get('items', [])
-                      if 'vol' in di and it[di['vol']] is not None}
         dates_used.append(d)
         for code, close in closes.items():
             f = factors.get(code)
-            if f is not None:
-                v = vols_today.get(code)
-                series.setdefault(code, []).append((d, close, f, v))  # v1.1 R4: +vol (观澜签字 2026-09-06 K=0.8)
+            if f is None:
+                continue
+            eff_f = f
+            if has_pc and _pos_num(f) and _pos_num(close):
+                pc = pre_closes.get(code)
+                if code not in cum_cf:
+                    cf = float(f)
+                else:
+                    cf = cum_cf[code]
+                    prev_c = last_raw.get(code)
+                    if _pos_num(pc) and prev_c is not None and abs(float(pc) - prev_c) > 0.015:
+                        ratio = float(pc) / prev_c
+                        if 0.2 < ratio < 5.0:
+                            cf = cf / ratio
+                cum_cf[code] = cf
+                last_raw[code] = float(close)
+                eff_f = cf
+            v = vols_today.get(code)
+            series.setdefault(code, []).append((d, close, eff_f, v))
     return dates_used, series
 
 def judge_stock(points):

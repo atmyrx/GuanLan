@@ -1,304 +1,74 @@
-# VCP 观澜专属投研工具箱能力收纳
-这里收纳了观澜专属的A股数据引擎和深度投研系统的调用说明。
+# GuanLan A股智能投研工具箱
 
-## 1. A股数据引擎 (GuanLan v4.7.0 | 框架V4.1 | 风控V4.2.1 | 豁免V4.2.2(M17) | 批量决策V4.5 | 模拟盘GL-JCL批1 | 账本事务层cashflow-v2)
-观澜通过 GuanLan 插件调用 A股数据引擎（引擎v4.7.0 + 选股框架V4.1[fv:f23fa85a，34a换绑] + 风控栈V4.2.1 + 豁免通道V4.2.2 + 批量决策V4.5 + 异步化M15，2026-10-20版本对齐同步；2026-10-14增GL-JCL模拟盘批1三命令，见下文GL-JCL节），支持的查询类型（对话与日报统一使用「命令（中文名）」双语格式）：
+## 1. A股数据引擎 · GuanLan v5.0.0
 
-### 当前生产调用契约补充（2026-10-19，优先于下文历史描述）
+### 入口、权限与回执
+- 工具 GuanLan，署名按当前部署 Agent 配置，使用 command。证券 symbol 放顶层，六位字符串保留前导零；batch_quotes 用顶层 symbols 英文逗号串；其余复杂参数按命令放 params JSON 对象，数组、数字及布尔值用原生类型。对话和日报提及命令时用「命令（中文名）」。用户可在 http://127.0.0.1:6088/guanlan/ 看只读终端，查数直接调插件。
+- self_check（入口自检）无参数。核对版本、主程序指纹、登记与实际入口。清单不是完整命令表；MATCH 不证明 R6 辅助模块、行情、交易日、账务、调度或通知正常。相同版本可能对应不同部署，以当前模块及业务回执为准。工具说明不是操作授权，定时任务另受当次任务书的时段、白名单与禁令限制。
+- 只并发互不依赖的公开查询。共享账本读写逐项串行，每步等真实业务回执；尤其不能并发扫描、占位、确认、模拟采样、交易和复核。外层 success 不等于业务成功。超时、冲突、未知、committed_needs_reconciliation 先查原请求与账本，不猜成功或失败、不换号盲重试。重放不是新增。
+- 支持 request_id 的写操作用稳定唯一编号：ASCII 字母或数字开头，其余限 ASCII 字母数字及 _ . : -，总长不超过128；同一业务重试保持编号和参数不变。没有真实回执不预写执行、发送或登记结果。
+- 实盘归用户决策并在券商执行，插件不下单。实盘成交事实、策略意见、退出计划、通知送达分别核实。GL-JCL 模拟盘由 Agent 按授权规则自主操作，实盘与模拟账本不混用。不向未经授权者披露账户、成交和持仓。
 
-本轮生产改造尚未统一验收；下文“批1验收通过”仅指2026-10-14历史版本，不证明当前源码。
-- 真实盘position_add/position_close是人工成交记账，不套用模拟成交时段限制。symbol仍放顶层；数量、价格等业务参数可放params对象，显式零值不再回退成缺省。override放params对象。
-- 买卖可传稳定字符串request_id；同ID不同业务参数拒绝。缺ID不保证请求级去重。失败、超时或committed_needs_reconciliation时先核对账本，不更换ID盲目重试。
-- request_id格式铁律（2026-10-20判例，两发实测学费）：仅[A-Za-z0-9_.:-]、字母数字开头、≤128位。@符号/中文/空格直接ReceiptError拒收——表象为operation_failed无traceback，易误诊为框架故障，实为参数校验。合规示例：demo.20260101.601899.buy200.14.32
-- paper_buy/paper_sell仅在中国时区09:30≤时间<11:30、13:00≤时间<14:57模拟成交；不模拟集合竞价。须交易日历确认开市，源行情年龄≤120秒、未来容差5秒。9:26只能准备采样，不能据此成交。
-- 顺延保留首次触发证据；后续调用满足条件时按该次有效报价执行，不保证自动捕获次日首价。部分卖出保留剩余持仓pending。全平省略shares，显式0、负数或小数不是全平。
-- portfolio_summary/paper_portfolio缺报价时须核对valuation_complete与缺失清单；未知完整估值或盈亏可能为null，不能当作零或真实亏损。
-- harvest_judgments/settle_results子进程非零退出或非法报告返回外层error；不再用外层success表示“仅跑完”。超时不证明未落盘。止损扫描覆盖未知则挂起，不按未触线结算。settle_results插件入口没有日期补跑参数。
-- 豁免及批量双日资金按交易日历确认最近两个已收盘交易日；盘中使用已完成日频数据，收盘后当日未发布则保持不可用。合法零净额不等于数据源故障。
-- 主力资金为大单加特大单净额的策略代理；主动买卖净流入另列，不可混用。财务历史可得性仍未关闭，候选池文件日期不是无前视偏差证明。
-- scan_anomalies只生成扫描结果，不代表邮件已经发送；发送端去重与平仓后旧通知失效仍未完成，不得宣称已闭环。
+### 研究与行情
+- 深度分析按问题选用，不强制填表。先给判断、主要依据与分歧；核实量价、均线、MACD、RSI、布林带和关键位，结合行业风格、市值、PE/PB及分位、ROE、现金流或适用安全垫，资金延续性、正式公告、政策与市场背景。区分事实、推断、传闻和缺口。注明行情源、时点、资金交易日与口径；大单+特大单净额是主力代理，不等于主动买卖净额。缺数不填零，旧价不冒充现价，故障不能解释为看空。
+- 新开仓给有效价格区间、放弃条件、止损、目标、整手股数及含费风险；持仓先报实际监控线、计划版本和触线证据，再讲持有、减仓或退出依据及重评条件。区分方向判断与已触发的纪律。无法核实就说缺什么，不用模板凑结论。
+- realtime_quote（实时报价）、batch_quotes（批量报价）、stock_info（个股档案）、capital_flow（资金流）、full_analysis（全景体检）、valuation_percentile（估值分位，years 默认5）。kline_indicators（K线指标）用顶层 symbol，params 可传 days 默认120、include_bars 默认 false；要K线柱传 true，核对证券、最新日期及 bars。
+- index_realtime（大盘实时读数）默认沪深300、上证、深成指、创业板；params.indices 扩展须用白名单带市场前缀代码。核对源时间、is_today、all_today 和 stale_warning，不以日频旧值兜底。market_check（开盘天气）是日频趋势及 risk_factor；market_temperature（市场温度计）只看最近已收盘交易日，核对 date、mode=completed_session 与样本，缺数据不评分，不从此命令取指数涨跌。
+- sector_ranking（行业排名）与 sector_rotation（行业轮动）核对 data_as_of、calendar_verified、coverage_complete、period_coverage、basis_dates、eligible_for_exemption。full_rotation 看 all_sectors 及滞后；partial_rotation 只用 observations/by_period 分列各期真实端点、有效数/31与缺口，不算完整动量、不用于豁免；snapshot_only 不是轮动。单日完整不代表完整20日窗口，核对 coverage_scope、full_window_complete。网页本地聚合不是申万一级排名。
+- watchlist_show（自选清单）、watchlist_add（加自选，symbol、name）、watchlist_remove（删自选，symbol）。scan_events（事件雷达，symbols、params.days）、lhb_detail（龙虎榜）、block_trade（大宗交易）后两者用 symbol、days；share_unlock（解禁榜）、earnings_forecast（业绩预告，date 可选）、sentiment_scan（舆情，symbol 或 symbols）、sentiment_rank（人气排名）。摘要不是已审阅的正式披露。
+- backtest（简化回测）用 symbol、start_date/end_date、strategy、initial_capital，策略 ma_cross/macd/rsi/boll。收盘信号下一日线开盘尝试，零量不成交，100股整手、双边费用，末期不强平；复权因子缺失或变化不出收益。未模拟排队、滑点等。stress_test（组合压力测试）用 scenario 或 custom_drop，模型推演不作成交依据。
 
-### 快速查询
-- `realtime_quote`：个股实时行情
-- `batch_quotes`：批量行情
-- `stock_info`：基本信息（PE/PB/总市值/流通市值/换手率/量比/股息率，Tushare数据源）
-- `sector_ranking`：行业板块涨跌排名（申万一级31个行业）
+### 筛选、算仓与判断
+- funnel_daily（每日漏斗，同时以 fail-safe 方式本地产出 left_pool 左侧双轨候选池）与 pool_show（终池名单，并兼容透传同日 left_pool 摘要及 event_flags 解禁/业绩预告排雷标红）可传 params.date=YYYYMMDD。核实产物交易日、覆盖数量与完整名单；running 不是完成，名单日期不证明财务数据无前视偏差。
+- stock_screen（单票筛选）与 batch_screen（批量筛选）走质量趋势轨（返回 entry_mode=trend；趋势防追高红线 RSI6≤60，依据 2024-2026 三年样本外检验收紧，温和沿轨同样受 RSI6≤60 约束）。批量 params 示例：{"symbols":["600000","000001"],"with_flow":true,"with_exemption":false,"compact":true}，每批最多30只；按同参数核实异步结果及缓存日期。核查请求与返回数量、error、资金覆盖和框架指纹；未完成不报零推荐。
+- 看 verdict、screening_scope、q5_state、q5_verified_pass、warnings。趋势、盈利、估值、拥挤风险和安全垫按实际风格规则判读。安全垫 PASS/FAIL/UNKNOWN 分开；早退缺字段不算合格。银行拨备须核实对应证券、合并口径、报告期、披露日及经审阅门槛，不用行业均值或摘要替代。research_only 不可升级建仓；定时任务不得改门槛。程序 PASS 不是正式推荐。
+- exemption_check（弱市豁免）核对板块相对强度及非下行、个股跑赢沪深300且均线多头、最近两个已收盘交易日主力合计为正且最新不流出。空头期趋势突破轨默认优先严停新（三年实证严停新优于豁免通道），豁免结果仅作极低频研究参考。oversold_screen（左侧双轨）与趋势轨分槽并行，params.symbols 最多30只；默认 mode=short_rebound（短期超跌均值回归），可选 mode=quality_mispriced（优质企业错杀：5年估值分位+ROE/现金流+回调，先硬门禁短路再查重接口）或 mode=both（单次拉数并行输出两轨及去重 passed_symbols，含 max_seconds=120 软超时护栏）。核实估值、财务与公告风险，不混用趋势门槛，不绕过共同风控。
+- position_size（ATR算仓上限）用 symbol，可传 entry，并可选 entry_high（区间上沿同止损重算与 conservative_zone_shares）、stop_loss（固定计划止损）、capital_override/cash_override（假设资金域，不读实盘账本）及 capital_tiers（最多6档本金对比）。核实实际 risk_factor、单笔含费止损损失、现金、组合敞口、集中度及连亏/日熔断。按计划固定止损、区间上沿和整手重算，不把单点 shares_final 当推荐数量。组合计划风险不是当月已实现亏损；成本已含费用不重复计。集中度提示不擅自新增禁买条件。
+- judgment_preflight（判断登记预检）只读，symbol 顶层六位代码，params 沿用 judgment_record 完整参数。检查字段位置、数据类型、日期、预测与推荐层级、入场区间和止损目标约束。validated 仅表示输入通过预检，不证明存在登记回执、筛选资格、交易日、最新版本或监控生效；正式登记仍须调用 judgment_record 并按 judgment_id 独立读回。
+- judgment_record（判断登记）顶层 symbol，params 必填 request_id、domain=real/paper、record_kind、thesis、invalidation、evidence_dims。证据仅填可核的 technical/capital_flow/sector/market/macro_catalyst，各项仅 as_of、summary。directional_forecast 另传 direction、有依据的 probability（0至1）、晚于登记日的 time_window_end；action_rationale 不传预测字段、不计分。
+- 实盘推荐另传 recommendation：tier=formal/conditional/research_only/withdrawn、valid_on（已核实适用交易日 YYYY-MM-DD）、screening_scope=screened_candidate/research_only/not_eligible、非空 conditions。正式或条件推荐须 screened_candidate，内含 entry_low、entry_high，外层 stop_loss、target，满足 0<止损<下沿≤上沿<目标；planned_entry 如有须在区间内。研究或撤销不传区间。同证券同适用日修订用最新 previous_id 和 change_reason，不混用 corrects。业务 recorded 且取得 judgment_id 后精确读回。次日计划不能用未来日期查今日视图。
+- judgment_list（判断查询）历史视图可按 judgment_id 精确读取，或用 date、start_date/end_date、symbol、domain、record_kind、limit、offset、full。盘前优先对照上个实际交易日日报和今日首买视图。首买视图单独传 {"domain":"real","recommendation_date":"北京时间今日YYYY-MM-DD","limit":100,"offset":0}，不混用历史筛选。核实 status=ok、view=entry_watch、valid_on、coverage、session_records 及分页 next_offset。no_structured_records 不等于筛完零推荐。视图不验证开市或全部买点条件；变更建议说明新增证据或纠错原因。
 
-### 技术分析
-- `kline_indicators`：K线 + 技术指标（MA5/10/20/60、MACD、RSI、布林带）
-  - pandas-ta可用时附加：KDJ、OBV、ATR、WR、CCI
-  - 自动计算均线排列、MACD金叉死叉、RSI超买超卖
-  - 返回技术面综合判断
+### 实盘成交与账务
+- 询问持仓或账户优先 portfolio_summary（账户总览）；position_show（活跃持仓）、account_show（资金）、trade_history（流水，可按 symbol）、trade_stats（交易统计）、trade_stats_monthly（月度统计）。启用退出计划接管时，portfolio_summary 对齐正式生效 effective_stop/effective_target，同时保留账本原值 ledger_stop_loss/ledger_target 并透出 plan_version、plan_confirmation、structure_price、catalyst_review_date、catalyst_due 与 monitoring_basis_status（计划不可核验不回退旧止损）。核对 valuation_complete 和缺价清单，估值不全不以成本补价；portfolio_snapshot_changed 可重新只读查询，不混合两次快照。行情源时间、资金与持仓账本更新时间、接口快照分开解释。
+- 用户明确报告券商成交，直接 import_fill（已成交登记），不过事前策略闸，不索要非必要凭证，不用越闸补登。顶层 symbol；params 含 request_id、side、裸成交均价 price、shares、evidence_type、evidence_ref，可选 name、stop_loss、target、明确对应的 judgment_id。人工日期模式用 trade_date=YYYY-MM-DD、fee_mode=estimated、evidence_type=manual_confirmation，不传 executed_at、total_fee。精确模式用 execution_id、带时区 executed_at、fee_mode=actual、total_fee 及对应证据。无时刻不编造先后；仅确认为独立成交才标 distinct。
+- 分查 booking_status、policy_status、fee_reconciliation_pending。登记不等于策略认可，entry_candidate 只是可能匹配。重复、时序不明、数量冲突、needs_reconciliation 先核账；止损未设须说明 stop_loss_unset/needs_exit_plan，不凭空补价。禁止同笔成交跨入口重记。
+- position_add（建仓）、position_increase（加仓）、position_close（平仓）为兼容记账入口，不替代 import_fill。加仓用本次裸价 cost 和新增 shares，不下移止损；平仓省略 shares 表示全平，显式数量须正整数且不超仓。position_update（改监控线）、account_set（账户设置）、risk_halt_reset（人工解除停手）仅按明确专项授权，不用于补差或规避纪律。update_trailing_stops（吊灯巡检）会写入，仅在授权流程使用；上述写操作均非盘中扫描权限。
+- account_cash_event（已发生资金事件）传 request_id、event_type=deposit/withdraw/dividend/tax_adjust、正数 amount、effective_date、note；分红及税款须 symbol。不执行转账。balance_calibration 只补记人工明确确认的历史余额修正，定时任务禁用；严格传 request_id、event_type、confirm=true、effective_date、cash_before、cash_after、expected_cash、evidence_ref、note，不再次改变现金或计入收益。
+- daily_reconcile（内部对账）只读，核对业务状态、股数、uncalibrated_diff、balance_calibration_total/count（实际字段 balance_calibration_total、balance_calibration_count）、diff、legacy_basis_symbols、basis_precision。内部一致不是券商核对。实盘及模拟仓精确成本优先 cost_basis_cents（剩余含费总成本，分）与 basis_source；不从展示单价反推。旧仓估算不自动回填，部分卖出比例分摊，全平结尾差。
 
-### 资金分析
-- `capital_flow`：个股资金流向（主力/超大单/大单/中单/小单，近5日趋势）
-  - 数据源：Tushare moneyflow（ETF不覆盖）
+### 退出计划、成交后复核
+- sell_check（卖出参考）只读，顶层 symbol，params.domain=real/paper；fast 与 force_refresh 不同时为 true。快检跳过补充研究。分别核实计划触发价、触发观测价、当前执行参考价和实际成交价；target_crowding_review 仅为目标区复核参考。缺报价不是未触线，本地持仓不等于券商可卖量。
+- 监控线、正式退出计划、建议改线和扫描实际采用版本分开报告。核对 position_id、版本、生效时间、hard_stop、目标动作与 confirmation：intraday 只指盘中确认，close 只指正式收盘确认。不得用新计划回判旧行情。缺计划不猜确认方式，触及目标待复核不等于自动卖出。
+- booking_followup_review_list（复核待办）可传 {"statuses":["evidence_ready"],"limit":32}，按 next_offset 分页。review_classification.needs_review_by_bucket 为全量已提交工作分类，核对 as_of_date，分开 historical_daily、current_daily、other_work、date_unverified；分类不改状态，不自动重开历史。blocked/ledger_busy 不是空队列。盘中不接管 daily_position_review；同日正式收盘证据不足按任务书分段重试，最多四次，后续15:35、17:30、20:00之后，间隔至少300秒。
+- booking_followup_review_read（读证据）原样传 intent 的 domain、event_id、position_id、work_kind。只按本次 evidence_ready 及 basis_digest 判断。booking_followup_review_submit（交评判）传四字段、basis_digest、decision；活跃仓 maintain/propose_revision/needs_review，只有有效计划才 maintain。逐笔卖出与全平评价分开。只有 recorded 算写回，未知按原身份读回；写建议不发布计划。
+- 仅用户明确确认具体计划后，booking_followup_plan_confirm（发布已落档建议）传原四字段、读回的 review_digest、confirm=true，不重填价格。sell_plan_confirm（确认退出计划）传 symbol 及 confirm=true、position_id、expected_version（首次0）、thesis、invalidation、hard_stop、confirmation。sell_evidence_record（登记已核凭证）仅据用户明确确认，传 symbol、confirm=true、kind、position_id、evidence_ref 和对应实证字段；sellable/dividend_lots/hard_trigger/target_fill 不混用，成交止盈归属须核实 event_id 与 plan_version。三项均禁止定时任务自动调用。
 
-### 综合分析
-- `full_analysis`：一次性拉取行情+技术面+基本面+资金面+daily_basic(PE/PB/换手率/量比)
-  - 观澜整合所有数据后给出明确建议
+### 盘中扫描、告警与日报
+- 先按任务书核实北京时间、监控窗口和开市证据。scan_anomalies（异动雷达）不传 symbols。默认 <=60 只优先走腾讯定向批量快源（已解析换手率/流通市值/量比，仅缺项记降级；失败或超限回退新浪全市场表，主行情源预算12秒，不是整个扫描时限）。支持正式计划 structure_price 触发「触及计划结构位（待复核）」（high，半场一次）与 catalyst_due 标示（不单发噪音告警）；正式计划硬止损「触及计划止损线（待核价）」60分钟内恶化超1%破冷却升级。每次扫描原子落盘只读 logs/last_scan_health.json。核对 scan_time、total、position_monitoring、hs300_basis 和 _meta.data_quality 下的 source、degraded、watchlist_missing、positions_missing、unverified_quote_symbols、duplicate_quote_symbols、limited_metric_symbols、quote_refresh、relative_checked_count、relative_skipped、relative_coverage_complete、primary_spot_budget、timings_ms。降级或缺覆盖不能报真正无异动。
+- 总览 freshness_verified=false，采集时间不是证券源时间。盘中沪深300须核对 hs300_basis.status、mode、来源、时点；指数缺失或不可比不推断相对强弱。价格事件在占位前核对证券源时间，过期、未来、未知均不当现价；超过120秒重新核价，必要时重扫，不手改事件。已证实的早先触发与当前价分列。缺价告警直接说明监控缺口。paper_monitor、paper_anomalies 仅供模拟风险观察，不是交易日认证、成交、顺延或通知凭证。
+- 日常异动只用本轮原样 delivery_events；按任务书筛选严重度，medium 只记录。先备好正文与 index_realtime 背景，指数不可用不阻断已核实风险提醒。alert_reserve（发送前占位）逐渠道传 params.channel=email/wecom、events 为1至32条原始事件。should_notify 不代表送达，兼容 alert_ack 是旧写入口，不可查询、不可替代占位确认。
+- 首买提醒仅限当日有效、watch_eligible=true、screened_candidate 且 formal+review_entry 或 conditional+review_conditions。已持有、当日成交、研究级、撤销、失效、状态冲突不发。核实开市及当前时段报价（不超过120秒、不接受未来）、闭区间、止损目标、失效条件和全部必要证据。全部满足用 conditions_met；仅价格满足且其余条件确须盘后确认才用 price_only，明示待确认项，不升级为买入建议。已知失败或应可核而缺证不发。
+- 买点占位仍用 alert_reserve，params 仅传 channel 和 entry_review 对象，后者严格含 symbol、valid_on、judgment_id、price、observed_at（真实源时点含时区）、source、review_state。不得混传 events。同日同证券同渠道共享一次配额，修订不重置。
+- 仅业务 reserved 后立即发送获准 event_ids，每次占位只发一次。未占位、冷却、过期、阻塞、失败、在途或未知均不发送；pending_attempts 先核原尝试。发送后 alert_delivery_ack（送达登记）使用原 channel、原 attempt_id、真实 outcome=delivered/failed/unknown。超时或送达不明用 unknown；登记不明核原回执或重交同一确认，不重发。分报渠道发送与账本确认，依任务书留痕。
+- 仅在用户明确授权的渠道和场景发送。SmtpMailer 用 SendEmail，不填 to，senderName 按当前 Agent 配置，正文 body。主题【GuanLan异动提醒】名称(代码) 异动类型，持仓附【持仓监控】；接近不写触及，目标复核不写成交。含 critical 时 priority=high，否则 normal。买点用【GuanLan买点提醒】名称(代码) 进入参考区间，normal。日报用【GuanLan日报】{日期} 自选股盘点。邮件末尾加「本分析仅供参考，不构成投资建议。」企微按当次授权与任务书投递。生成报告、记日记不构成发送授权。
+- daily_report（盘后日报）核实 status=ok/partial/unavailable、report_date、generated_at、hs300_basis 的 calendar_verified 与 verified_session、coverage_complete、requested、total、valid_quote_count、missing_quotes、missing_changes、missing_metrics、incomplete_technical、duplicate_watchlist_symbols、daily_status、daily_basic_status。必须对应目标已收盘交易日；未核实交易日期不做价格比较，个股与指数、技术和估值缺项分列。生成报告不等于已发送或已完成判断登记。
+- daily_brief（结构化盘后简报）只读，禁止传 symbol 或 symbols。params 可含 report_date=YYYY-MM-DD、view=facts|tables|plain（默认 facts），核对实际交易日、账户完整性、缺失证券、估值及对账状态，实盘与模拟盘分开。view=prepare 另需 expected_business_digest、sections、summary，重新取当前事实核验定稿；view=missing_notice 仅传 report_date 及 view 说明核心行情缺失。prepared 与 notice_prepared 均不构成投递许可，不执行通知、交易或记账。
+- daily_pack（紧凑盘后研究事实包）只读聚合、零宿主改造依赖，可选 params.date/report_date、include_market/include_rotation/include_pools/include_holdings/include_pending、max_pool_items（1..50，默认25）、offline（默认false）。一次返回市场+宽度+行业轮动摘要、趋势终池与左侧双轨池（含 event_flags 排雷标红）、实盘+模拟盘精简风险卡（含 needs_deep_review 与触发原因）及待办/盲评计数；空账本/无本地池/无 SQLite/无 TushareToken 均优雅降级不报错。与 daily_brief 配合 2 次调用拿齐全部确定性事实。
 
-### 自选股管理
-- `watchlist_add`：添加自选股（symbol + name）
-- `watchlist_remove`：移除自选股
-- `watchlist_show`：查看当前自选股列表
+### GL-JCL 模拟盘
+- paper_portfolio（模拟总览）核对持仓身份、分组、数量、周期、现金、估值、缺报价、stop_hit、target_hit、pending_action；检查 ledger_reconciliation.status、quantity_issues、cash_replay_complete、cash_diff、basis_residuals、legacy_basis_symbols、inventory_verified、performance_verified。WARN 披露估算及残差；FAIL/INCOMPLETE/UNAVAILABLE、关键核验缺失、回放不全或数量冲突暂停新增风险。可独立核实的旧仓仍查必要止损，不擅自修账。绩效未验证不为策略背书。
+- paper_buy/paper_sell 仅经交易日认证的北京时间09:30≤时间<11:30或13:00≤时间<14:57；任务书可进一步收窄。使用实时有效报价，不模拟集合竞价，不绕过T+1、停牌、涨跌停、预算与风控。上一交易日按真实日历追溯，先核原始提案、有效日、持仓周期、历史执行及未知尝试；旧价、超预算、脱离区间、出生即触线不成交。
+- paper_buy（模拟建仓）顶层 symbol，params 包括 request_id、group、intent、expectation、shares（100股整手）、stop_loss、target。exp 按有效实验提案，趋势和左侧分别核验；ctrl_a 固定 intuition_test；ctrl_b 固定 random_baseline。只有独立有据概率且实验允许才传 conviction。按实际模拟资本、市场系数、含费风险和现金重算，拒绝不越闸，明确 added 才记新增。
+- paper_sample_weekly（周度对照采样）按任务书限周一且本周首个已确认开市日，09:26前不抽样，正式执行须在模拟成交窗口。先用 {"read_existing":true} 读回并核本周记录，not_found 不证明未成交。正式 params 仅 selected_symbols（本周 exp、ctrl_a 实际建仓代码数组）、ticket_budget=6000、stop_pct=0.05、target_pct=0.10。采样不成交、不预留现金。等 ready_for_recheck、proposal_persisted=true、当日 sample_day、有效 proposal_id 和三层完整提案。preview/partial/blocked/未知不执行，不换号重抽。
+- ctrl_b 逐笔复核实际报价严格在原止损和目标之间，原100股含费不超6000元。仅原样传每份 proposal 的 symbol 与完整 params，保留 proposal_id、原 request_id、reason、expectation 等，不自行构造、换票、调量或附加概率。
+- paper_sell（模拟卖出）传 symbol、request_id、intent=stop_loss_hit/target_hit/logic_invalidated/time_expiry/discipline/partial_profit。全平省略 shares，部分卖出传正整数且不超仓。首触减半须先核同周期未执行，向下取整至100股。deferred 仅顺延，rejected 不是顺延；跨日执行用执行日稳定编号，保留首次触发证据，不承诺次日首价。
+- 核对 position_id、sale_kind、sold_shares+remaining_shares=shares_before。部分卖出须 remaining_shares>0、position_closed=false、position_status=active；全平须余量0、position_closed=true、position_status=closed。不能仅凭兼容 status=closed 判全平。成交后独立读取 paper_portfolio 核库存与对账，矛盾或未知停止该标的后续动作。paper_update（模拟调参）传 symbol、request_id、reason、reason_code=trail_stop/target_adjust/logic_tighten 及 stop_loss 或 target；止损只上移，不干预正常 ctrl_b 参数。
 
-### 持仓管理（v3.3.0+）
-
-#### position_increase（加仓记账）
-- 仅登记券商确认的新增成交，不下单；要求恰好一条活跃持仓。position_add仍拒绝重复建仓。
-- symbol顶层；params必填cost（本次裸成交价，非含费持仓成本）、shares（新增正整数股数，非总股数）、request_id（稳定唯一字符串）。
-- 仅扣新增金额及统一费率引擎计算的费用，加权更新整体成本，保留原建仓日期、entry_reason及HWM。
-- stop_loss/target默认继承；不允许通过加仓下移止损。风险按合并仓位核算，月度组合敞口不重复计旧仓。
-- override_market/override_budget只接受params内JSON布尔值；启用须有override_by/override_reason。连亏、日熔断及月度总闸不可穿透。
-- 同ID同参数返回原回执；同ID异参数拒绝。失败或committed_needs_reconciliation先核账，不换ID盲重试。
-- 返回实际cost/shares、fees/cash_debit/available_cash。不是错账修复入口，禁止对已经登记的成交再次加仓记账。
-- 验收：隔离回归及专属并发、进程恢复测试通过；宿主入口验收未完成。源码及manifest写入不证明宿主元数据已刷新。
-- `position_add`：买入建仓（symbol + cost + shares + stop_loss + target + reason）
-  - 自动扣减可用资金（成本×数量+佣金5元）
-  - positions内cost自动更新为含佣金摊薄成本（2026-10-20实证：11.717→11.7337=(3515.1+5)/300），trades流水记原始成交价
-  - 自动写入交易记录，request_id合规时同步入幂等回执（account._booking_receipts_v1）
-- `position_close`：卖出平仓（symbol + sell_price + shares + reason）
-  - 自动计算盈亏、持有天数
-  - 自动返还可用资金（卖出价×数量-佣金）
-  - 自动写入交易记录
-- `position_show`：查看当前活跃持仓
-
-### 交易记录（v3.3.0+）
-- `trade_history`：查看完整交易历史（可按symbol筛选）
-- `trade_stats`：胜率统计（胜率/总盈亏/平均持有天数/最佳最差交易）
-
-### 账户资金（v3.3.0+）
-- `account_set`：设置总资本和可用资金
-- `account_show`：查看账户资金（总资本/可用资金）
-
-### 组合概览（v3.3.0+）
-- `portfolio_summary`：一次性拉取持仓+实时价格+盈亏+距止损/目标距离+账户资金+总资产+总盈亏
-  - **翔问"我的持仓"或"账户情况"时，直接用这个命令**
-
-### 盯盘扫描（v3.3.0+）
-- `scan_anomalies`（盘中异动雷达）：7类异动检测 + 持仓监控（止损/目标触发提醒；#35修复2026-09-30：持仓行情缺失不再静默跳过，data_missing高危警报点名止损/目标监控失效）+ V4.2 T+1资金续流验证（昨主力净流入≥2000万今回吐≥50%→快闪嫌疑high；今日续流→续流确认medium）。数据链（#35 2026-09-30）：新浪AKShare快照主源，显式失败或watchlist命中率<50%（隐性脏数据）自动降级腾讯批量备胎；回执带_meta.data_quality（source/degraded/缺失清单）——**degraded=true或anomaly含"数据缺失"时，零异动≠真无异动**。腾讯源下量比/换手/市值检测降级不可用（宁缺勿假），放量维度Tushare兜底
-  - 自动读取watchlist + positions，返回severity分级结果（normal/medium/high/critical）
-  - 检测类型：涨跌停逼近、放量突破/跌破MA20/MA60、主力资金异动、独立走势、高换手率、量价背离
-- `daily_report`：盘后日报，自选股当日表现+次日关注要点
-
-### 选股框架（v4.0.0+）
-- `market_check`（开盘天气）：大盘环境判断（沪深300趋势：多头/空头/缠绕 → 对应操作建议；V4.2.1起附带risk_factor系数：多头1.0/缠绕0.7/空头0.5，大盘定下注大小不定能不能下注）
-- `stock_screen`：五风格组分路由选股 + 三问 + 禁买清单（参数：`symbol`，单只个股）
-  - **禁买清单（任一触发即REJECT）**：市值<100亿 / RSI6>65（V4.1校准：6日RSI配短周期阈值65，原>70已收紧）/ 价格>布林上轨 / 均线空头排列(MA5<MA20<MA60)
-  - **行业映射**：110个Tushare细分行业 → 5个风格组（A周期/B金融/C成长/D消费/E稳定），未命中默认D组
-  - **Q1 趋势向上**：MA5>MA20 且 MACD柱>0
-  - **Q2 能赚钱（按风格分化）**：周期ROE≥8% / 金融≥10% / 成长≥8%且营收增速≥15% / 消费≥12% / 稳定≥8%
-  - **Q3 价格合理（5条独立路由）**：
-    - A周期：PE分位≤40% OR PB分位≤50%（5年窗口，最少250样本）
-    - B金融：银行PB≤1.0破净 / 券商PB分位≤50%
-    - C成长：PEG≤1.0（G=营收增速, Cap=50%）
-    - D消费：PE分位≤50% AND PB分位≤65%（医药走PEG不走PE分位）
-    - E稳定：股息率≥3% OR PB分位≤40%
-  - **Q5 安全垫（按风格）**：周期资产负债率≤60% / 成长研发费率≥5% / 消费毛利率≥20% / 稳定经营现金流/营收≥5%。原数字门槛不变，改标须另行调研验证。
-  - **q5-corrective-v1**：分项state为PASS/FAIL/UNKNOWN；必检项缺失或非法为UNKNOWN且不放行，已知低于下限（含零或负值）为FAIL；真实零负债率仍可达标，负负债率为UNKNOWN。
-  - **金融组**：拨备检查未接入，state=UNKNOWN、required=false，保留旧筛选资格并标记Q5_UNCOVERED；pass不等于安全性已验证，未实现不等于NOT_APPLICABLE。
-  - 批量摘要传播q5_state/q5_required/q5_reasons/warnings/screening_contract；缓存与版本指纹区分新旧判定。早退缺少Q5明细不代表合格。
-  - 验证及未覆盖范围见docs/q5_corrective_v1.md。tests/沿用本地开发、不发布约定；完整四态与实网宿主验收未完成。
-  - **版本戳**：[fv:hash8] 写入 position_add 的 reason 字段，胜率按框架版本分组统计
-  - 返回 PASS（三问+禁买全通过） / REJECT + 具体原因（含风格组路由信息和 [stale_data] 等警告）
-
-### 回测引擎（v3.3.0+）
-- `backtest`：策略历史回测（symbol + params: start_date/end_date/strategy/initial_capital）
-  - 4种策略：ma_cross(MA5/MA20金叉死叉) / macd(MACD柱翻转) / rsi(超买超卖) / boll(布林通道)
-  - 输出：年化收益率/最大回撤/夏普比率/胜率/交易明细/净值曲线采样
-  - 回测允许零股交易，纯粹反映信号质量
-
-### 事件型异动扫描（v3.3.0+）
-- `scan_events`：4类事件异动聚合扫描（symbols + params: days）
-  - 龙虎榜异动 / 大宗交易折溢价 / 限售解禁预警 / 业绩预告触发
-- `lhb_detail`：个股龙虎榜明细（symbol + params: days）
-- `block_trade`：个股大宗交易明细（symbol + params: days）
-- `share_unlock`：全市场限售解禁排名
-- `earnings_forecast`：业绩预告（params: date，自动推断报告期）
-
-### 舆情分析（v3.3.0+）
-- `sentiment_scan`：个股/批量舆情聚合（symbol 或 symbols）
-  - 5维度：机构参与度/综合评价/关注度/买入欲望(参与意愿)/热门概念
-- `sentiment_rank`：全市场人气排名TOP100
-
-### 组合压力测试（v3.3.0+）
-- `stress_test`：历史极端行情模拟（params: scenario 或 custom_drop）
-  - 5预设场景：crash_2015(股灾-35%) / crash_2024(1月雪崩-12%) / trade_war(贸易战-25%) / covid_2020(疫情-16%) / 924_surge(+25%)
-  - 用Beta模型估算个股压力（个股跌幅=大盘跌幅×行业Beta）
-  - 自定义：custom_drop参数指定任意涨跌幅
-
-### 板块轮动追踪（v3.3.0+）
-- `sector_rotation`：31个申万一级行业动量分析
-  - 计算5日/10日/20日累计涨跌幅
-  - 6类信号：accelerating(加速流入) / decelerating(加速流出) / uptrend(持续上行) / downtrend(持续下行) / rebounding(超跌反弹) / pulling_back(高位回调)
-  - 返回Top5强势/弱势 + 全行业明细
-
-### 市场温度计与增强（v3.2补录，2026-09-06寻回）
-- `market_temperature`：最近已收盘交易日的市场情绪评分（涨跌停+涨跌比+真实换手率+成交额→0-100；非盘中实时温度）。盘中返回上一已收盘交易日；收盘后当日必要数据未齐则不评分，不静默以旧日替代。请核对date、mode=completed_session及样本说明；必要数据失败时score/sentiment为null，不得当0或中性。hs300_change不再随本命令返回，大盘另用market_check；分档文字不是交易或自动下单授权。
-- `trade_stats_monthly`：月度复盘（按月/胜率/盈亏比统计）
-- `position_update`：更新活跃持仓风控参数（symbol + stop_loss + target），秒级更新不走文件修改
-  - ⚠ 风控披露：此命令不过四道闸（闸只挂position_add），用于已有持仓调参；新开仓必须走position_add过闸
-
-### 风控栈五闸（V4.1/V4.2）
-- position_add 现带四道Pre-trade闸，触闸返回rejected+完整计算过程（日报可直接引用）：
-  - Rule 1 无有效止损拒单（止损是风险预算的分母）
-  - Rule 3 连亏3笔停手（只平不建；盈利平仓自动清零，人工解除须evidence）
-  - Rule 4 日熔断3%（当日已实现亏损达标即拒，次日自愈）
-  - Rule 2 单笔风险(entry−stop)×shares ≤ 2%×总资本（超预算拒单）
-  - Rule 5 月度风险总闸：活跃持仓敞口+新仓风险 ≤ 6%×总资本（V4.1新增，2/6法则下半句；浮盈锁利仓止损≥成本风险归零不占预算）
-- `position_size`：ATR仓位计算器（symbol必填，entry可选）——按2%预算÷(ATR×2.0)算建议股数，四态verdict（OK/SKIP_SIGNAL不足半手舍弃/DOWNSIZE_CASH按资金降仓/SKIP_CASH）。建议仓位，终裁在翔
-- `update_trailing_stops`：V4.2吊灯止损巡检——锚定持仓期最高价HWM（首次K线回溯回填），回撤分层倍数（<1×ATR→3.0 / 1-2×→2.5 / >2×→2.0，LeBeau吊灯A股宽版），棘轮只上移，positions.json含hwm字段（挂日报21:05自动跑，亦可手动）
-- `risk_halt_reset`：连亏停手人工解除（params: cleared_until/reset_by/evidence三键，无凭据拒绝解除；supervised专用不进自动任务）
-- `exemption_check`：弱市豁免三证明单票查询（symbol必填）——板块庇护（M17-2026-09-22修订：板块RS排名前1/3且非downtrend——双动量体系，相对强度选板块+绝对下限防垃圾堆冠军，业界对齐IBD RS百分位；旧uptrend/accelerating规则废止）+个股独立（20日涨幅跑赢沪深300+均线多头）+T+1资金续流（近2日主力合计为正且最新不流出），三证明全过=空头市场可半预算试探。rotation滞后约2交易日，结果带时点性。与闸内共用_exemption_check本体（单一事实源，V4.2.1翔批2026-09-10）；batch_screen同源复用（#27-③，2026-09-13）
-- `batch_screen`：批量三问（symbols必填，六位代码数组或逗号串，上限30只/次）——循环调用stock_screen v4.1五风格内核本体（34a修复2026-09-29换绑，原误绑v3；meta.framework_version+framework_hash可溯源内核版本），输出摘要表（代码/verdict/一行原因/pe/pb/rsi6/close/style_group/flow_2d_sum）+仅PASS股全字段明细。⚠调用形态（M13修正2026-09-13）：推荐JSON（参数放params对象内，如params: {symbols: [601899, 000807]}）；k=v路径多票须引号包裹（symbols="601899,000807"，裸逗号被解析器拒绝），布尔参数k=v传法失效必须JSON。with_flow默认true；with_exemption默认false（弱市场景rotation滞后慎开，显式传true开启）。P5哨兵：flow全灭或错误过半时data_quality警告行。pacing 0.35s/票，单票失败进error不阻塞（#27，三方会审+Nova r12实测修正，A方案同步·5分钟墙）
-
-### 判断账本与每日漏斗（v4.3.0）
-- `harvest_judgments`：收割日记中的〔JUDGE〕判断块入judgments.jsonl账本（幂等：mtime水位线+内容指纹去重，重复调用零副作用）。外层status=success仅代表子进程跑完，还需看result.exit_code。挂日报21:05自动跑
-- `funnel_daily`（每日全市场漏斗→「候选池」）：V4.3.1异步化四路径——产物在→缓存秒回完整报告（source:cache）；产物不在→后台起跑+秒回running(约3分钟)；运行中→进度回报；僵尸标记>10分钟→自动清理重跑。**产物文件是唯一事实源，回执只报状态不报数据**。params.date主入口（如date=20260910），command暗门兼容旧约。挂每日例行自动跑（定时任务）
-- `pool_show`（终池完整名单查询，2026-10-19激活/34c）：读最新（或params.date指定，如date=20261016）final_pool_*.json，返回全名单+meta（trade_date/l1/l2/final计数）。纯读零API零写入。此前查全名单需FileOperator直读json绕路，盘中任务禁FileOperator背景下ctrl_b采样（市值分层）断链——本命令是该场景唯一合法通道。卫星脚本pool_show.py（9/28）+主进程转发壳（b584-586三连修：变量名/信封形状判例）
-- 相关文件：judgments.jsonl（判断账本）/results.jsonl（到期结算，settle_results.py）/final_pool_*.json（终池名单，pool_show读此）/unlock_report_*.json（解禁对表）——判断日记规范见judgment_spec_v1.md〔JUDGE〕格式
-
-### GL-JCL模拟盘（v4.6.0，批1 2026-10-14观澜验收通过）
-paper_trading.py独立模块（主进程转发壳挂载，注册区零接触），真实行情+真实费率+代码强制纪律的判断力训练场。设计文档docs/paper_trading_design_v1.md（v1.5），五铁律+制度等价最高约束。paper_前缀四件套（positions/trades/account/snapshots）与real物理隔离。
-- `paper_buy`（虚拟建仓）：params JSON必填 group(exp|ctrl_a|ctrl_b)/intent(受控枚举:trend_follow/mean_reversion/value_breaknet/event_driven/intuition_test/random_baseline——ctrl_a固定intuition_test、ctrl_b固定random_baseline)/expectation(预期情景口供)/shares(100整数倍)/stop_loss/target，可选conviction(0-1概率，带上则同步写judgments行model_version=paper-v0)。流程：制度等价校验（停牌拒单/一字板双条件拒单/整手校验——北交所30%科创创业20%主板10%ST5%）→六道闸（ledger注入paper账本，capital=10000锚）→资金校验（1手超预算换替补禁特批）→快照出生证先行（落盘成功才写账，文件名时间戳+data_quality标记）→写持仓/流水/账本。触闸拒单落rejected行（框架空头期正确行为证据链）
-- `paper_sell`（虚拟平仓）：params必填intent(stop_loss_hit/target_hit/logic_invalidated/time_expiry/discipline/partial_profit)，可选shares(部分平仓，剩余成本保持原单价#36a禁摊薄)。T+1：当日买入当日止损触发→deferred登记顺延（trigger_date+次日首笔有效价执行+exec_slippage制度损耗结算）；一字跌停卖不出→同顺延族
-- `paper_portfolio`（虚拟盘总览）：paper持仓+实时盈亏+距止损/目标+分group统计+real对照行+Q2耗尽监控（available<50%capital警告）。只读命令
-- ⚠调用形态：参数全放params JSON对象（与batch_screen M13同族），symbol顶层k=v。采样时点纪律：每周一9:26后（竞价时段信息不完全不下单，批1验收裁决）
-- 判例锚：闸ledger注入全键契约(trades/capital/positions缺键即拒)/费率单一事实源_calc_fees/settle双集合join(real/paper互不覆盖)/exec_slippage双分类(制度损耗exec_delayed vs 纪律损耗delayed_execution月报分列)
-
----
-
-## 2. 深度投研系统 (TradingAgents-CN)
-通过 PowerShellExecutor 调用容器内 ta_run4.py 执行多Agent深度分析。
-
-### 主路径：容器直调（路径B，所有标的通用）
-
-**Step 1: 后台启动分析**
-```
-docker exec tradingagents-backend bash -c "nohup python /app/data/ta_run4.py {symbol} {date} > /app/data/ta_output_{symbol}.log 2>&1 &"
-```
-
-**Step 2: 轮询日志**（每30-55秒读一次，直到出现 [SAVED] Result saved）
-```
-Start-Sleep -Seconds 55
-docker exec tradingagents-backend tail -10 /app/data/ta_output_{symbol}.log
-```
-
-**Step 3: 读取结果JSON**
-```
-docker exec tradingagents-backend python -c "import json; f=open('/app/data/analysis_result.json','r'); d=json.load(f); print(json.dumps(d.get('decision',{}), ensure_ascii=False)); print(d.get('state_reports',{}).get('final_trade_decision','')[:600])"
-```
-
-### 深度等级
-默认使用 max_debate_rounds=1（相当于深度1级快速），耗时约8-10分钟。---
-
-## 3. 全球金融数据信源聚合 (DigitalOracle v1.0)
-基于 Digital Oracle 上游库封装的同步插件。一键拉取全球宏观、利率、商品、股票、加密、预测市场与期权数据。
-
-### 一键全球宏观面板
-- `GetGlobalMacroDashboard`：并行抓取恐惧贪婪指数+美联储利率概率+美债收益率+黄金原油+比特币+核心股指
-  - risk_assets：附加风险资产列表（如 SPY,QQQ,GC=F）
-  - coin_ids：加密资产列表（如 bitcoin,ethereum）
-  - countries：央行政策利率国家代码（如 US,CN,JP,EU）
-
-### 信源列表查询
-- `ListProviders`：列出全部可用金融信源及参数说明
-
-### 定向数据抓取
-- `FetchMarketData`：指定信源拉取数据
-  - provider/source：信源标识（polymarket/yahoo/treasury/cftc/coingecko/deribit_futures/deribit_options/fear_greed/cme_fedwatch/worldbank/bis/web/yfinance_options/edgar）
-  - params（JSON字符串）：传给信源的参数
-  - 常见参数：polymarket(slug_contains/limit)、yahoo(symbol/interval/limit/start_date/end_date)、treasury(curve_kind/year)、cftc(commodity_name/limit)、web(query)、yfinance_options(ticker/expiration)、edgar(ticker/limit)
-
-### 应用场景
-- 盘前建立全球宏观基准（情绪+利率+大宗商品）
-- 验证A股板块逻辑（如黄金/铜价验证有色板块）
-- 监控外围风险事件（预测市场/期权IV/恐惧贪婪指数）
-
-### 注意事项
-- Yahoo Finance 有请求频率限制，高峰期可能被限流（429 Too Many Requests）
-- FedWatch 和加密期限结构耗时较长，可能超时
-- 推荐先调用 GetGlobalMacroDashboard 建立总览，再用 FetchMarketData 定向深挖
-
-
----
-
-## 附：49命令中文名对照表（46显式action分支 + GL-JCL前缀族3命令，2026-10-19普查口径与manifest自述一致，日常对话统一双语格式）
-
-### 📊 看盘问价
-| 命令 | 中文名 |
-|---|---|
-| realtime_quote | 实时报价 |
-| batch_quotes | 批量报价 |
-| stock_info | 个股档案 |
-| sector_ranking | 行业红黑榜 |
-| sector_rotation | 板块轮动图 |
-| market_temperature | 市场温度计 |
-| market_check | 开盘天气 |
-
-### 🩺 个股体检
-| kline_indicators | K线全指标 |
-| capital_flow | 主力资金流 |
-| full_analysis | 全景体检 |
-
-### 🛒 自选池
-| watchlist_add / remove / show | 加自选 / 删自选 / 看自选清单 |
-
-### 💼 持仓与账本
-| position_add | 建仓（过五道岗） |
-| position_close | 平仓结算 |
-| position_update | 改止损/改目标 |
-| position_show | 看持仓 |
-| position_remove | 删持仓记录 |
-| position_size | 仓位计算器 |
-| trade_history | 交易流水 |
-| trade_stats | 胜率统计 |
-| trade_stats_monthly | 月度对账 |
-| portfolio_summary | 账户总览 |
-| account_set / show | 账户校准 / 查余额 |
-
-### 🛡️ 风控五件套（2026-09-13起）
-| risk_halt_reset | 停手解除 |
-| update_trailing_stops | 吊灯巡检 |
-| stress_test | 极端行情模拟 |
-| exemption_check | 豁免三证明查询 |
-| batch_screen | 批量三问 |
-| settle_results | 到期结算 |
-
-### 🎯 选股与情报
-| stock_screen | 三问选股 |
-| valuation_percentile | 估值分位尺 |
-| scan_anomalies | 盘中异动雷达 |
-| scan_events | 事件雷达 |
-| lhb_detail | 龙虎榜明细 |
-| block_trade | 大宗交易 |
-| share_unlock | 解禁榜 |
-| earnings_forecast | 业绩预告 |
-| sentiment_scan | 舆情透视 |
-| sentiment_rank | 人气榜 |
-
-### 📜 复盘与任务
-| backtest | 历史回测 |
-| daily_report | 盘后日报 |
-| harvest_judgments | 判断收割 |
-| funnel_daily | 每日全市场漏斗（产出「候选池」final_pool_YYYYMMDD.json，cashflow-v2新口径~56只） |
-| pool_show | 终池完整名单（第46命令，2026-10-19激活） |
-
-### 🧪 GL-JCL模拟盘三命令（2026-10-14批1，观澜验收通过）
-| paper_buy | 虚拟建仓（过六道闸+制度等价） |
-| paper_sell | 虚拟平仓（T+1/顺延族） |
-| paper_portfolio | 虚拟盘总览（只读） |
-
-### 🔑 Override通道（2026-09-16翔批）
-券商已成交但被风控闸拒单时的合法补登路径（position_add显式参数）：
-- `override_market=true`：跳过Rule 6市场闸（豁免三证明）
-- `override_budget=true`：跳过Rule 2单笔预算超限
-- `override_by`：终裁人（必填）
-- `override_reason`：越闸理由（必填，建议ASCII）
-- 纪律：仅豁免市场判断类闸——Rule 1止损/Rule 3连亏/Rule 4熔断/Rule 5月度总闸不可穿透；OVERRIDE戳自动入reason留档；supervised专用不进自动任务
-- ⚠ 调用形态铁律（M16-2026-09-22判例；2026-10-20修订：10-19改造后dispatcher已双路径取参，基础参数放params对象亦可正常入账——实盘标的实测。混合形态仍为首选，override三键必须放params JSON对象）：
-  首选混合形态：symbol=600674, cost=15.87, ..., params={"override_market": true, "override_by": "your_name", "override_reason": "manual_discretion_YYYYMMDD"}
-  亦可用（2026-10-20实测）：基础参数全放params对象，实测标的正常入账
-  仍禁止：override_market=true顶层k=v → 布尔不达（M13同族：k=v传布尔失效，此条10-20复核仍有效）
-- 同族病灶族谱：batch_screen（M15已修，异步化）/position_add（M16判例在案）/position_close（9/16同招）——"params字符串化后基础参数丢失"待瑶序框架层根治
+### 复盘与校准
+- review_submit（交易过程复盘）传 request_id、domain=real/paper、position_id 或 event_id 二选一、plan_adherence=followed_plan/broke_plan/unknown、thesis_verification、lesson_hypothesis，可选 competing_explanation。检查真实记录状态与 execution_history_complete，部分减仓不伪造整仓复盘。与成交后待办的评判提交区分。
+- harvest_judgments（收割日记判断）与 settle_results（到期结算）核对业务报告及退出状态，超时不证明未落盘；止损覆盖未知挂起，不按未触线结算。结算入口无日期补跑参数。日记不覆盖有效结构化判断。
+- audit_queue（审计队列）可传 domain=all/real/paper、since_date；partial、blocked、unavailable 不当作清账。calibration_report（校准报告）可传 month=YYYY-MM，返回除主校准口径外另附只读 blind_eval_appendix（盲评对照附表）与 six_dim_index（六维月度校准索引）。方向评分、止损路径、纪律与交易表现分开；匹配样本不足30不判校准优劣。
+- swap_compare（换股净优势比较）只读确定性计算。params 传 current_holding（symbol/price/shares/expected_return_pct/可选 stop_loss/hard_stop_triggered）与 candidate（symbol/price/expected_return_pct/可选 stop_loss），可选 horizon_days（默认20）/cash_yield_ann/slippage_bps/no_trade_buffer_pct。同期限对比续持、换股（整手、摩擦只扣一次）与持现；硬止损已触发强制返回 EXIT_CURRENT_FIRST。
+- blind_eval（独立判断盲评对照）独立追加式台账（blind_eval_ledger.jsonl），不触碰实盘/模拟账本。params.action=status|seal|seal_from_pool|judge|reveal|settle|report。seal_from_pool 从本地 final_pool + left_pool 自动组装白名单事实包一键幂等封存（尊重 daily_cap=4 上限）；先 seal/seal_from_pool 封存事实包与隐藏 Q 基线（含泄漏检查），再 judge 锁定不可覆盖首判 I，完成 I 后才允许 reveal 分支 H（揭晓 Q）或 I2（等预算二次盲看）；settle 本地结算 5/20 日结果，report 输出含零差全分母及等量随机删票基线的配对统计（不足30条标 INSUFFICIENT_SAMPLE_DESCRIPTIVE_ONLY）。
+- R6 模拟分组复盘读取 sample_quality、排除数量与比较资格。paper_sample_exclusions_v1.json 只用于实验样本隔离，原始交易、盈亏与纪律计数保留。未配置仅作未净化参考；登记损坏或身份冲突暂停相关比较。已复盘平仓不代表全部成交，各指标分母分别说明。

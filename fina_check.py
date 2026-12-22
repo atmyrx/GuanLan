@@ -35,7 +35,23 @@ FIN_SET = {'银行', '证券', '保险', '多元金融', '信托'}  # 观澜签�
 ROE_MIN = 8.0          # Q1, 年度口径 | 出处: 观澜8/17三问原定义(连续两年ROE>=8为质量股通用门槛, 价值投资质量筛选传统; 五风格组分化: 消费12%/金融10%另定, 此处L3全池底线)
 DEBT_MAX = 60.0        # Q2, 百分比 | 出处: 非金融企业健康杠杆线(教材参考值60%, 较70%高风险线从严半档, 2026-10-11 VSearch验证; 金融股豁免因吸收存款即负债, 结构特殊——观澜9/6签字)
 OCF_NP_MIN = 0.5       # Q3: 同份合并现金流量表经营现金流净额/净利润；阈值未变，旧营业利润替代公式已废止。
-MIDYEAR = '20260630'   # 中报期, pending判定线 | 维护: 每季度首周人工更新下期(看板#23维护栏, 首查2027-01)
+def required_min_report_period(as_of_text):
+    """#28 (2026-11-16): statutory quarterly floor replaces hardcoded MIDYEAR.
+
+    A-share mandatory disclosure deadlines: annual+Q1 by 0430, interim by 0831,
+    Q3 by 1031. Jan-Apr is the annual/Q1 release window -> last year's Q3 is
+    the legal minimum; companies disclosing earlier simply expose a newer
+    latest report via the normal latest-period selection.
+    """
+    d = datetime.strptime(as_of_text, "%Y%m%d").date()
+    y, m = d.year, d.month
+    if 5 <= m <= 8:
+        return f"{y}0331"
+    if 9 <= m <= 10:
+        return f"{y}0630"
+    if m >= 11:
+        return f"{y}0930"
+    return f"{y - 1}0930"
 PACING = 0.35          # 秒/票
 
 def _get_api():
@@ -65,7 +81,7 @@ def fetch_fina(api, ts_code):
             time.sleep(1.0)
     return None
 
-def judge(rows, is_fin, as_of=None, cashflow_rows=None):
+def judge(rows, is_fin, as_of=None, cashflow_rows=None, income_rows=None):
     """Three questions over reports announced before the target date.
 
     Date-only announcements on the target day are conservatively excluded.
@@ -117,9 +133,18 @@ def judge(rows, is_fin, as_of=None, cashflow_rows=None):
                 'reason': '目标日前无可确认已公告财报；当日公告无时分，保守排除'}
     rows = [by_period[period] for period in sorted(by_period, reverse=True)]
     latest = rows[0]
-    # pending: 中报未披露
-    if str(latest.get('end_date', '')) < MIDYEAR:
-        return {'verdict': 'pending', 'reason': f"最新报告期{latest.get('end_date')} < {MIDYEAR}, 中报未披露",
+    if cutoff.month >= 5:
+        required_annual = f"{cutoff.year - 1}1231"
+        if not any(row.get("end_date") == required_annual for row in rows):
+            return {
+                "verdict": "pending",
+                "reason": f"年报披露截止后缺少已确认公告的{required_annual}年报",
+                "latest_end": latest.get("end_date")}
+    # pending: 当期法定财报未披露 (#28, 动态底线取代硬编码MIDYEAR)
+    min_period = required_min_report_period(cutoff_text)
+    if str(latest.get('end_date', '')) < min_period:
+        return {'verdict': 'pending',
+                'reason': f"最新报告期{latest.get('end_date')} < 法定底线{min_period}, 当期财报未披露",
                 'latest_end': latest.get('end_date')}
     # Q1: 最近两个年度报告 ROE >= 8
     annuals = [r for r in rows if str(r.get('end_date', '')).endswith('1231')][:2]
@@ -179,8 +204,45 @@ def judge(rows, is_fin, as_of=None, cashflow_rows=None):
         return {"verdict": "pending",
                 "reason": "同报告期现金流报表版本冲突，不能任意选择"}
     ocf, net_profit = next(iter(amounts))
-    if not finite_number(ocf) or not finite_number(net_profit):
-        return {"verdict": "pending", "reason": "经营现金流或净利润金额缺失"}
+    profit_source = "cashflow.net_profit"
+    if not finite_number(ocf):
+        return {"verdict": "pending", "reason": "经营现金流金额缺失或非法"}
+    if net_profit is None:
+        # A date match is a conservative linkage, NOT proof of revision identity.
+        # Never merge fields from different cashflow versions or use parent profit.
+        keys = ("ts_code", "end_date", "report_type", "ann_date", "f_ann_date")
+        signatures = {tuple(r.get(k) for k in keys) for r in versions}
+        if (len(signatures) != 1
+                or any(not isinstance(r.get("ts_code"), str)
+                       or not r["ts_code"] for r in versions)):
+            return {"verdict": "pending", "reason": "现金流版本关联键不唯一或缺失"}
+        signature = next(iter(signatures))
+        matched = []
+        for row in income_rows or []:
+            if not isinstance(row, dict):
+                return {"verdict": "pending", "reason": "利润表结构非法"}
+            if tuple(row.get(k) for k in keys) != signature:
+                continue
+            try:
+                announced = parse_day(row.get("ann_date"))
+                actual = parse_day(row.get("f_ann_date"))
+                period = parse_day(row.get("end_date"))
+                if (str(row.get("report_type")) != "1"
+                        or min(announced, actual) < period
+                        or max(announced, actual) >= cutoff):
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                return {"verdict": "pending", "reason": "利润表披露日期非法"}
+            value = row.get("n_income")
+            if not finite_number(value):
+                return {"verdict": "pending", "reason": "匹配利润表总净利润缺失或非法"}
+            matched.append(value)
+        if not matched or any(value != matched[0] for value in matched[1:]):
+            return {"verdict": "pending", "reason": "缺少严格匹配的合并利润表或总净利润冲突"}
+        net_profit = matched[0]
+        profit_source = "income.n_income"
+    if not finite_number(net_profit):
+        return {"verdict": "pending", "reason": "净利润金额缺失或非法"}
     if net_profit <= 0:
         q3 = {"pass": False, "reason": "同份现金流量表净利润非正，比值无意义"}
     else:
@@ -193,13 +255,21 @@ def judge(rows, is_fin, as_of=None, cashflow_rows=None):
             "announcement_date": newest,
             "definition": "n_cashflow_act / net_profit; same consolidated statement",
             "reason": "同份合并现金流量表经营现金流净额/净利润，对照阈值%s" % OCF_NP_MIN}
+    q3.update({
+        "profit_source": profit_source,
+        "cashflow_source": "cashflow.n_cashflow_act",
+        "net_profit": net_profit, "operating_cashflow": ocf,
+        "definition": "consolidated operating cashflow / total net income",
+        "linkage_policy": "same statement or exact symbol/period/type/ann_date/f_ann_date",
+        "revision_identity_verified": False,
+        "financial_contract": "cashflow-income-match-v1"})
     all_pass = q1['pass'] and q2['pass'] and q3['pass']
     note = f"最新期{latest.get('end_date')} roe={latest.get('roe')} (中报参考, 判定用年度)"
     return {'verdict': 'pass' if all_pass else 'fail',
             'q1': q1, 'q2': q2, 'q3': q3, 'note': note,
             'latest_end': latest.get('end_date')}
 
-def main():
+def _main_unlocked():
     args = sys.argv[1:]
     if not args:
         sys.exit("need trade_date, e.g. python fina_check.py 20260904 [--limit 10]")
@@ -220,10 +290,38 @@ def main():
         limit = int(args[args.index('--limit') + 1])
         if limit <= 0:
             raise ValueError("financial limit must be positive")
-    src = DATA_DIR / f"screened_{date}_circ80.json"
+    import hashlib
+    source_date = date
+    if "--source-date" in args:
+        pos = args.index("--source-date")
+        if pos + 1 >= len(args):
+            raise ValueError("source date required")
+        source_date = args[pos + 1]
+        if (len(source_date) != 8 or not source_date.isascii()
+                or not source_date.isdigit()
+                or datetime.strptime(source_date, "%Y%m%d").strftime("%Y%m%d")
+                   != source_date or source_date > date):
+            raise ValueError("invalid or future source date")
+    src = DATA_DIR / f"screened_{source_date}_circ80.json"
     if not src.exists():
         sys.exit(f"L1 output missing: {src.name}")
-    pool = json.loads(src.read_text(encoding='utf-8'))['items']
+    source_bytes = src.read_bytes()
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    source_data = json.loads(source_bytes.decode("utf-8"))
+    if not isinstance(source_data, dict):
+        raise ValueError("invalid source pool")
+    # Legacy default-date fixtures remain supported; explicitly older inputs
+    # must carry their own genuine trade-date metadata.
+    if "--source-date" in args:
+        meta = source_data.get("_meta")
+        if not isinstance(meta, dict) or meta.get("trade_date") != source_date:
+            raise ValueError("source pool trade date mismatch")
+    pool = source_data.get("items")
+    if (not isinstance(pool, list) or not pool
+            or any(not isinstance(row, dict)
+                   or not isinstance(row.get("ts_code"), str)
+                   or not row["ts_code"] for row in pool)):
+        raise ValueError("invalid or empty source pool items")
     if limit:
         pool = pool[:limit]
     api = _get_api()
@@ -247,6 +345,10 @@ def main():
                     if _row.get("verdict") != "api_fail" and (
                             _row.get("evaluation_as_of") != date
                             or _row.get("financial_policy") != "cashflow-v2"
+                            or _row.get("financial_contract")
+                               != "cashflow-income-match-v1"
+                            or _row.get("source_pool_date") != source_date
+                            or _row.get("source_pool_sha256") != source_sha256
                             or _row.get("announcement_policy")
                                != "ann_date strictly before target date"):
                         raise ValueError(
@@ -275,11 +377,10 @@ def main():
         checkpoint_bytes += b"\n"
     stats = {'processed_new': 0, 'skip_done': 0, 'pass': 0, 'fail': 0, 'pending': 0, 'api_fail': 0}
     t0 = time.time()
-    for i, row in enumerate(pool, 1):
-        code = row['ts_code']
-        if code in done:
-            stats['skip_done'] += 1
-            continue
+    _CKPT_FLUSH_EVERY = 25
+    dirty_rows = 0
+
+    def _eval_one(code):
         info = ind_map.get(code, {})
         is_fin = info.get('industry') in FIN_SET
         r = fetch_fina(api, code)
@@ -287,7 +388,6 @@ def main():
         if r is None:
             result = {'ts_code': code, 'name': info.get('name'), 'industry': info.get('industry'),
                       'verdict': 'api_fail', 'reason': '重试后仍None'}
-            stats['api_fail'] += 1
         else:
             try:
                 if not isinstance(r, dict):
@@ -334,6 +434,39 @@ def main():
                         raise ValueError("cashflow symbol mismatch")
                     cash_rows.append(statement)
                 verdict = judge(rows, is_fin, as_of=date, cashflow_rows=cash_rows)
+                if (verdict.get("verdict") == "pending"
+                        and verdict.get("reason")
+                        == "缺少严格匹配的合并利润表或总净利润冲突"):
+                    # Query only when the original cashflow profit is absent.
+                    time.sleep(PACING)
+                    income = api(
+                        "income", {"ts_code": code, "report_type": "1"},
+                        "ts_code,ann_date,f_ann_date,end_date,report_type,n_income,update_flag")
+                    if not isinstance(income, dict):
+                        raise ValueError("income response unavailable")
+                    income_fields = income.get("fields")
+                    income_items = income.get("items")
+                    income_required = {
+                        "ts_code", "ann_date", "f_ann_date", "end_date",
+                        "report_type", "n_income"}
+                    if (not isinstance(income_fields, list)
+                            or any(not isinstance(f, str) for f in income_fields)
+                            or len(set(income_fields)) != len(income_fields)
+                            or not income_required.issubset(income_fields)
+                            or not isinstance(income_items, list)):
+                        raise ValueError("invalid income schema")
+                    income_rows = []
+                    for item in income_items:
+                        if (not isinstance(item, (list, tuple))
+                                or len(item) != len(income_fields)):
+                            raise ValueError("invalid income row width")
+                        observation = dict(zip(income_fields, item))
+                        if observation.get("ts_code") != code:
+                            raise ValueError("income symbol mismatch")
+                        income_rows.append(observation)
+                    verdict = judge(
+                        rows, is_fin, as_of=date,
+                        cashflow_rows=cash_rows, income_rows=income_rows)
             except (ValueError, TypeError, OverflowError):
                 verdict = {
                     "verdict": "api_fail",
@@ -344,47 +477,143 @@ def main():
                 'evaluation_as_of': date,
                 'announcement_policy': 'ann_date strictly before target date',
                 'point_in_time_verified': False}
-            stats[result['verdict'] if result['verdict'] in ('pass', 'fail', 'pending') else 'api_fail'] += 1
         result.update({
             "evaluation_as_of": date,
             "announcement_policy": "ann_date strictly before target date",
             "point_in_time_verified": False,
             "financial_policy": "cashflow-v2",
+            "financial_contract": "cashflow-income-match-v1",
+            "source_pool_date": source_date,
+            "source_pool_file": src.name,
+            "source_pool_sha256": source_sha256,
             "historical_reconstruction_allowed": False})
-        addition = (
-            json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n"
-        ).encode("utf-8")
-        atomic_write_bytes(ckpt_f, checkpoint_bytes + addition)
-        checkpoint_bytes += addition
-        if result["verdict"] != "api_fail":
-            completed[code] = result
-        stats['processed_new'] += 1
-        if i % 50 == 0:
-            el = time.time() - t0
-            print(f"progress {i}/{len(pool)} | {json.dumps(stats)} | {el:.0f}s elapsed", flush=True)
+        return result
+
+    try:
+        for i, row in enumerate(pool, 1):
+            code = row['ts_code']
+            if code in done:
+                stats['skip_done'] += 1
+                continue
+            result = _eval_one(code)
+            if result['verdict'] == 'api_fail':
+                stats['api_fail'] += 1
+            else:
+                v_key = result['verdict'] if result['verdict'] in ('pass', 'fail', 'pending') else 'api_fail'
+                stats[v_key] += 1
+            addition = (
+                json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n"
+            ).encode("utf-8")
+            checkpoint_bytes += addition
+            dirty_rows += 1
+            if dirty_rows >= _CKPT_FLUSH_EVERY:
+                atomic_write_bytes(ckpt_f, checkpoint_bytes)
+                dirty_rows = 0
+            if result["verdict"] != "api_fail":
+                completed[code] = result
+            stats['processed_new'] += 1
+            if i % 50 == 0:
+                el = time.time() - t0
+                print(f"progress {i}/{len(pool)} | {json.dumps(stats)} | {el:.0f}s elapsed", flush=True)
+        retry_codes = [r["ts_code"] for r in pool if r["ts_code"] not in completed]
+        if retry_codes and len(retry_codes) <= 50:
+            if PACING > 0:
+                time.sleep(min(2.0, PACING * 4))
+            for code in retry_codes:
+                result = _eval_one(code)
+                addition = (
+                    json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n"
+                ).encode("utf-8")
+                checkpoint_bytes += addition
+                dirty_rows += 1
+                if dirty_rows >= _CKPT_FLUSH_EVERY:
+                    atomic_write_bytes(ckpt_f, checkpoint_bytes)
+                    dirty_rows = 0
+                if result["verdict"] != "api_fail":
+                    stats["api_fail"] = max(0, stats["api_fail"] - 1)
+                    v_key = result["verdict"] if result["verdict"] in ("pass", "fail", "pending") else "api_fail"
+                    stats[v_key] += 1
+                    completed[code] = result
+    finally:
+        if dirty_rows > 0:
+            atomic_write_bytes(ckpt_f, checkpoint_bytes)
+            dirty_rows = 0
     # --limit is a diagnostic partial run, not a complete export.
     complete = limit is None and pool_codes.issubset(completed)
+    export_sha256 = None
     if complete:
+        from hashlib import sha256
+
         passed_rows = [
             completed[code] for code in sorted(pool_codes)
             if completed[code]["verdict"] == "pass"]
-        atomic_write_bytes(
-            out_f, "".join(
-                json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
-                for row in passed_rows).encode("utf-8"))
-    print(json.dumps({
-        'status': 'ok' if complete else 'partial',
+        export_bytes = "".join(
+            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+            for row in passed_rows).encode("utf-8")
+        atomic_write_bytes(out_f, export_bytes)
+        export_sha256 = sha256(export_bytes).hexdigest()
+    from collections import Counter
+    final_counts = Counter(
+        completed[code]["verdict"] for code in pool_codes if code in completed)
+    pending_reasons = Counter(
+        str(completed[code].get("reason", "unspecified"))
+        for code in pool_codes
+        if code in completed and completed[code]["verdict"] == "pending")
+    decided = final_counts["pass"] + final_counts["fail"]
+    warnings = []
+    if final_counts["pending"] or final_counts["api_empty"]:
+        warnings.append("存在无法判定的标的；处理完整不代表财务数据覆盖充分")
+    if not complete:
+        warnings.append("本轮未完成全量导出")
+    report = {
+        'status': ('ok_with_warnings' if warnings else 'ok') if complete else 'partial',
         'date': date, 'pool': len(pool), **stats,
+        'financial_contract': 'cashflow-income-match-v1',
+        'source_pool_date': source_date,
+        'source_pool_file': src.name,
+        'source_pool_sha256': source_sha256,
+        'universe_note': '名单来源日期不代表当日行情筛选；财务按date评估',
+        'final_counts': dict(final_counts),
+        'pending_reasons': dict(pending_reasons),
+        'decided_count': decided,
+        'decided_coverage': decided / len(pool) if pool else None,
+        'warnings': warnings,
         'export_complete': complete,
         'export_file': out_f.relative_to(DATA_DIR).as_posix() if complete else None,
+        'export_sha256': export_sha256,
         'unresolved_codes': sorted(pool_codes - completed.keys()),
         'note': (
             '完整通过池已原子导出' if complete
             else '本轮不完整，未替换通过池；可复用checkpoint继续处理'),
         'elapsed_s': round(time.time() - t0)
-    }, ensure_ascii=False, indent=1, allow_nan=False))
+    }
+    # Diagnostic --limit runs never overwrite the full-run quality report.
+    if limit is None:
+        atomic_write_bytes(
+            policy_dir / f"fina_summary_{date}.json",
+            json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    print(json.dumps(report, ensure_ascii=False, indent=1, allow_nan=False))
     if not complete:
         sys.exit(1)
+
+def main():
+    """Serialize financial workers independently of money-ledger access."""
+    from filelock import FileLock, Timeout
+    lock = FileLock(str(DATA_DIR / ".fina_worker.lock"), timeout=0)
+    try:
+        lock.acquire()
+    except Timeout:
+        print(json.dumps({
+            "status": "busy",
+            "error_code": "financial_refresh_already_running",
+            "export_complete": False
+        }, ensure_ascii=False))
+        sys.exit(2)
+    try:
+        return _main_unlocked()
+    finally:
+        lock.release()
+
 
 if __name__ == '__main__':
     main()

@@ -66,6 +66,8 @@ def pull_one(api, api_name, params, fields):
 def snapshot_kline(trade_date, api):
     """Validate both streams before saving; each file replacement is atomic."""
     import math
+    import os
+    from filelock import FileLock, Timeout
     from ledger_io import atomic_write_json
 
     def validate(document, kind, cached=False):
@@ -100,19 +102,54 @@ def snapshot_kline(trade_date, api):
                     raise ValueError("invalid snapshot numeric value")
         return codes
 
-    f_daily = DATA_DIR / f"kline_daily_{trade_date}.json"
-    f_adj = DATA_DIR / f"kline_adj_{trade_date}.json"
-    try:
-        if f_daily.exists() and f_adj.exists():
-            rd = json.loads(f_daily.read_text(encoding="utf-8"))
-            ra = json.loads(f_adj.read_text(encoding="utf-8"))
-            daily_codes = validate(rd, "daily", cached=True)
-            adj_codes = validate(ra, "adj", cached=True)
-            if not daily_codes.issubset(adj_codes):
+    from kline_archive import _locations, _ordinary, _raw, pending_path, read
+
+    def publish(pair):
+        daily, adj = pair
+        if not validate(daily, "daily", cached=True).issubset(
+                validate(adj, "adj", cached=True)):
+            raise ValueError("adjustment coverage incomplete")
+        if os.path.lexists(archive):
+            raise ValueError("pending snapshot conflicts with archive")
+        entries = ((paths["daily"], daily), (paths["adj"], adj))
+        for path, document in entries:
+            if os.path.lexists(path) and json.loads(_raw(path)) != document:
+                raise ValueError("pending snapshot conflicts with existing file")
+        for path, document in entries:
+            if not os.path.lexists(path):
+                atomic_write_json(path, document)
+        pending.unlink()
+        return {"status": "ok", "trade_date": trade_date,
+                "daily_rows": len(daily["items"]), "adj_rows": len(adj["items"])}
+
+    def existing():
+        if os.path.lexists(pending):
+            _ordinary(pending)
+            return publish(json.loads(pending.read_bytes()))
+        daily = read(DATA_DIR, trade_date, "daily")
+        adj = read(DATA_DIR, trade_date, "adj")
+        if daily is not None and adj is not None:
+            if not validate(daily, "daily", cached=True).issubset(
+                    validate(adj, "adj", cached=True)):
                 raise ValueError("cached adjustment coverage incomplete")
             return {"status": "skip", "trade_date": trade_date}
-        if f_daily.exists() or f_adj.exists():
-            raise ValueError("incomplete cached pair; manual verification required")
+        if daily is not None or adj is not None or any(
+                os.path.lexists(path) for path in paths.values()):
+            raise ValueError("legacy incomplete pair; manual verification required")
+        return None
+
+    try:
+        pending = pending_path(DATA_DIR, trade_date)
+        DATA_DIR.mkdir(exist_ok=True)
+        _ordinary(DATA_DIR, True)
+        archive, paths = _locations(DATA_DIR, trade_date)
+        lock = DATA_DIR / ".kline_cleanup.lock"
+        if os.path.lexists(lock):
+            _ordinary(lock)
+        with FileLock(str(lock), timeout=0):
+            result = existing()
+            if result is not None:
+                return result
         rd = pull_one(api, "daily", {"trade_date": trade_date}, FIELDS_DAILY)
         time.sleep(PACING)
         ra = pull_one(api, "adj_factor", {"trade_date": trade_date}, FIELDS_ADJ)
@@ -134,11 +171,15 @@ def snapshot_kline(trade_date, api):
                 },
                 "fields": document["fields"], "items": document["items"],
             })
-        DATA_DIR.mkdir(exist_ok=True)
-        atomic_write_json(f_daily, payloads[0])
-        atomic_write_json(f_adj, payloads[1])
-        return {"status": "ok", "trade_date": trade_date,
-                "daily_rows": len(rd["items"]), "adj_rows": len(ra["items"])}
+        with FileLock(str(lock), timeout=0):
+            result = existing()
+            if result is not None:
+                return result
+            atomic_write_json(pending, payloads)
+            return publish(payloads)
+    except Timeout:
+        return {"status": "fail", "trade_date": trade_date,
+                "reason": "snapshot maintenance busy; no snapshot written by this call"}
     except (ValueError, TypeError, KeyError, AttributeError, OSError):
         return {"status": "fail", "trade_date": trade_date,
                 "reason": "snapshot validation or persistence failed; existing files preserved where possible"}

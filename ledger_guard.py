@@ -17,7 +17,12 @@ def recovered_access(root, allowed_names, lock):
     preventing business reads or writes. Exceptions from business code are
     not swallowed and do not imply rollback: writes must use LedgerBatch.
     """
+    names = frozenset(allowed_names)
+    canonical = {"paper_positions.json", "paper_trades.jsonl",
+                 "paper_account.json", "judgments.jsonl"}
+    if canonical <= names:
+        names = names | {"reviews.jsonl", "decision_receipts.json"}
     with lock:
-        store = RecoveryStore(root, allowed_names)
+        store = RecoveryStore(root, names)
         store.recover()
         yield store

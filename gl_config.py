@@ -38,7 +38,7 @@ def read_fee_config(env=None):
     env = os.environ if env is None else env
     return {
         "stock_rate": _number(
-            env, "BROKER_COMMISSION_STOCK", 0.00025, 0.01),
+            env, "BROKER_COMMISSION_STOCK", 0.0002854, 0.01),
         "etf_rate": _number(
             env, "BROKER_COMMISSION_ETF", 0.00025, 0.01),
         "minimum": _number(

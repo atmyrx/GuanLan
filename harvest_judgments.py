@@ -172,10 +172,12 @@ def _main_locked():
     processed = load_watermark()
     dedup_keys = load_ledger_keys()
     ledger_lines = []
+    nonblank_before = 0
     if J_FILE.exists():
         for line in J_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line:
+                nonblank_before += 1
                 try:
                     obj = json.loads(line)
                     if not isinstance(obj, dict):
@@ -186,7 +188,9 @@ def _main_locked():
                     raise ValueError("damaged judgment ledger; harvest refused") from exc
 
     report = {"files_scanned": 0, "files_new": 0, "blocks_found": 0,
-              "rows_appended": 0, "dup_skipped": 0, "malformed_skipped": 0}
+              "rows_appended": 0, "dup_skipped": 0, "malformed_skipped": 0,
+              "malformed_samples": [], "ledger_lines_before": nonblank_before,
+              "ledger_lines_after": nonblank_before}
     new_rows = []
     scanned_mtimes = {}  # harvest-time mtime per file (NOT commit-time): a file updated mid-harvest stays dirty for next run
     for diary in sorted(DIARY_DIR.glob("*.txt")):
@@ -205,6 +209,10 @@ def _main_locked():
             fields = extract_fields(m.group(1), diary.name)
             if not fields:
                 report["malformed_skipped"] += 1
+                if len(report["malformed_samples"]) < 3:
+                    _snippet = (m.group(1)[:120] + "...") if len(m.group(1)) > 120 else m.group(1)
+                    report["malformed_samples"].append(
+                        {"file": diary.name, "snippet": _snippet.replace("\n", " ")})
                 continue
             row = dict(fields)
             row["agent"] = AGENT
@@ -255,6 +263,20 @@ def _main_locked():
         fresh.update(scanned_mtimes)  # L1 fix: watermark advances even when new_rows empty; mtime from harvest-time not commit-time
         save_watermark(fresh)
     report["rows_appended"] = len(new_rows)  # L6 fix 2026-09-02 (观澜 audit): counter declared but never wired; dry mode reads as "would append N"
+    if new_rows and not dry:
+        try:
+            with J_FILE.open("r", encoding="utf-8") as ledger:
+                report["ledger_lines_after"] = sum(
+                    1 for line in ledger if line.strip())
+        except OSError:
+            report["ledger_lines_after"] = None
+    # #32-3 (2026-11-16): malformed blocks must be loud, never silent under exit_code=0
+    report["malformed_count"] = report["malformed_skipped"]
+    report["rows_committed"] = 0 if dry else len(new_rows)
+    if report["malformed_skipped"] > 0:
+        report["warnings"] = [
+            f"malformed_judge_blocks={report['malformed_skipped']}: 判断块格式错误被跳过，"
+            f"账本只进了一部分；对照 judgment_spec_v1.md 修正日记后重收（幂等安全）"]
     report["mode"] = "dry-run" if dry else "commit"
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

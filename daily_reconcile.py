@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """GuanLan v4.3 daily reconciliation (22b R3).
-Mechanical integrity checks; standalone-runnable now, AutoScheduler mount planned with 22a.
+Mechanical integrity checks shared by the CLI and plugin; no automatic correction.
 
 Checks:
-  T1 funding triangle : cash + active position cost == capital + realized PnL (tol 0.01).
+  T1: cash + remaining basis == capital + realized PnL + net dividends
+      + documented prior balance corrections (tol 0.01).
        Assumes complete trade history, fee-inclusive costs/PnL, and a reconciled
        capital anchor. External cash flows must be reconciled separately.
   T2 replay sync      : per symbol, sum(buy shares) - sum(sell shares) == held shares (or 0)
@@ -25,13 +26,7 @@ BASE = Path(__file__).parent
 TOL = 0.01
 STALE_DAYS = 10
 
-def load(p):
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
-
-def _main_locked():
-    account = load(BASE / "account.json")
-    positions = load(BASE / "positions.json")
-    trades = load(BASE / "trades.json")
+def _evaluate(account, positions, trades):
     import math
 
     def number(value, positive=False):
@@ -77,22 +72,37 @@ def _main_locked():
 
     # T1 funding triangle
     if account:
-        pos_cost = sum(
-            p["cost"] * p["shares"]
-            for p in positions.get("positions", [])
-            if p.get("status") == "active")
-        realized = sum(t["pnl"] for t in trades if t.get("action") == "sell")
-        capital = account["total_capital"]
-        lhs = account["available_cash"] + pos_cost
-        rhs = capital + realized
-        ok = abs(lhs - rhs) <= TOL
+        from decimal import Decimal
+        from booking_core import position_basis
+        active = [p for p in positions["positions"] if p.get("status") == "active"]
+        pos_cost = sum((position_basis(p) for p in active), Decimal("0"))
+        legacy = [p["symbol"] for p in active
+                  if p.get("basis_source") != "cash_debits_v1"]
+        realized = sum((Decimal(str(t["pnl"])) for t in trades
+                        if t.get("action") == "sell"), Decimal("0"))
+        capital = Decimal(str(account["total_capital"]))
+        cash = Decimal(str(account["available_cash"]))
+        lhs = cash + pos_cost
+        net_dividends = Decimal(str(number(account.get("cumulative_dividends", 0))))
+        from cash_events import calibration_total
+        adjustment = calibration_total(account)
+        raw_rhs = capital + realized + net_dividends
+        rhs = raw_rhs + adjustment
+        ok = abs(lhs - rhs) <= Decimal(str(TOL))
         r["checks"]["T1_triangle"] = {
             "pass": ok, "cash": account["available_cash"],
-            "position_cost": round(pos_cost, 2),
-            "total_capital": capital, "realized_pnl": round(realized, 2),
-            "expected_book_equity": round(rhs, 2),
-            "diff": round(rhs - lhs, 2),
-            "scope": "完整交易历史、含费成本和已核对本金；不证明外部资金流完整"}
+            "position_cost": float(round(pos_cost, 2)),
+            "total_capital": account["total_capital"],
+            "realized_pnl": float(round(realized, 2)),
+            "net_dividends": float(net_dividends),
+            "expected_book_equity": float(round(rhs, 2)),
+            "balance_calibration_total": float(adjustment),
+            "balance_calibration_count": len(account.get("balance_calibrations_v1", [])),
+            "uncalibrated_diff": float(round(raw_rhs - lhs, 2)),
+            "diff": float(round(rhs - lhs, 2)),
+            "legacy_basis_symbols": legacy,
+            "basis_precision": "legacy_estimate_present" if legacy else "cent_total",
+            "scope": "内部资金三角；历史单价估算单列，不证明券商余额或外部资金流完整"}
         if not ok:
             fails.append("T1")
     else:
@@ -146,19 +156,28 @@ def _main_locked():
         r["checks"]["T3_staleness"] = {"note": "no updated field"}
 
     r["status"] = "FAIL" if fails else ("WARN" if stale else "PASS")
-    print(json.dumps(r, ensure_ascii=False, indent=2))
-    sys.exit(1 if fails else 0)
+    return r
+
+
+def reconcile(paths, lock):
+    """Inspect the three documents under the existing transaction discipline."""
+    from real_ledger import access, read_json
+
+    positions_path, trades_path, account_path = paths
+    with access(paths, lock):
+        return _evaluate(
+            read_json(account_path, None),
+            read_json(positions_path, None),
+            read_json(trades_path, None))
+
 
 def main():
     from filelock import FileLock
-    from real_ledger import access
-    paths = (
-        BASE / "positions.json", BASE / "trades.json", BASE / "account.json")
-    lock = FileLock(str(BASE / "guanlan.lock"), timeout=60)
-    # Recover before reading; hold the writer's lock across all checks.
-    # No account initialization or ledger correction is performed here.
-    with access(paths, lock):
-        return _main_locked()
+
+    paths = (BASE / "positions.json", BASE / "trades.json", BASE / "account.json")
+    report = reconcile(paths, FileLock(str(BASE / "guanlan.lock"), timeout=60))
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    sys.exit(1 if report["status"] == "FAIL" else 0)
 
 
 if __name__ == "__main__":

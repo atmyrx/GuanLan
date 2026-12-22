@@ -74,11 +74,102 @@ def main():
                      'point_in_time_verified', 'historical_use_warning')},
            "count": len(items),
            "items": items}
+    out["meta"]["financial_quality"] = meta.get("financial_quality") or {
+        "status": "unknown", "reason": "artifact_quality_missing"}
     out["meta"]["point_in_time_verified"] = (
         meta.get("point_in_time_verified") is True)
     out["meta"]["historical_use_warning"] = (
         meta.get("historical_use_warning")
         or "历史财务版本未验证，不得作为无前视偏差回测证据")
+
+    # Batch 11: fail-safe attach pure-local left_pool & event_flags (zero network, zero write)
+    def _compact_left_item(row):
+        m = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        return {
+            "code": str(row.get("code") or row.get("ts_code") or "")[:6],
+            "name": row.get("name"),
+            "industry": row.get("industry"),
+            "entry_mode": row.get("entry_mode"),
+            "close": m.get("close"),
+            "mv_yi": m.get("mv_yi"),
+            "pe_ttm": m.get("pe_ttm"),
+            "pb": m.get("pb"),
+            "rsi6": m.get("rsi6"),
+            "bias20": m.get("bias20"),
+            "pe_pct_3y": m.get("pe_pct_3y"),
+            "pb_pct_3y": m.get("pb_pct_3y"),
+        }
+
+    left_exact = DATA_DIR / f"left_pool_{expected_date}.json"
+    left_candidates = [left_exact] if left_exact.is_file() else sorted(
+        path for path in DATA_DIR.glob("left_pool_*.json")
+        if valid_date(path.stem.split("_")[-1])
+        and path.stem.split("_")[-1] <= expected_date
+    )
+    left_file = left_candidates[-1] if left_candidates else None
+    all_symbols = [item["code"] for item in items if isinstance(item.get("code"), str)]
+    if left_file is None:
+        out["left_pool"] = {
+            "status": "missing",
+            "file": None,
+            "trade_date": None,
+            "date_matched": False,
+            "valuation_basis": None,
+            "short_rebound_count": 0,
+            "quality_mispriced_count": 0,
+            "short_rebound": [],
+            "quality_mispriced": [],
+        }
+    else:
+        try:
+            lp_doc = json.loads(left_file.read_text(encoding="utf-8"))
+            lp_meta = lp_doc.get("_meta") if isinstance(lp_doc.get("_meta"), dict) else {}
+            lp_sr = [r for r in (lp_doc.get("short_rebound") or []) if isinstance(r, dict)]
+            lp_qm = [r for r in (lp_doc.get("quality_mispriced") or []) if isinstance(r, dict)]
+            lp_date = str(lp_meta.get("trade_date") or left_file.stem.split("_")[-1])
+            for r in lp_sr + lp_qm:
+                c = r.get("code") or r.get("ts_code")
+                if isinstance(c, str) and c:
+                    all_symbols.append(c)
+            out["left_pool"] = {
+                "status": "ok",
+                "file": left_file.name,
+                "trade_date": lp_date,
+                "date_matched": lp_date == expected_date,
+                "valuation_basis": lp_meta.get("valuation_basis"),
+                "short_rebound_count": len(lp_sr),
+                "quality_mispriced_count": len(lp_qm),
+                "short_rebound": [_compact_left_item(r) for r in lp_sr[:30]],
+                "quality_mispriced": [_compact_left_item(r) for r in lp_qm[:30]],
+            }
+        except (OSError, ValueError, TypeError):
+            out["left_pool"] = {
+                "status": "unreadable",
+                "file": left_file.name,
+                "trade_date": None,
+                "date_matched": False,
+                "valuation_basis": None,
+                "short_rebound_count": 0,
+                "quality_mispriced_count": 0,
+                "short_rebound": [],
+                "quality_mispriced": [],
+            }
+
+    try:
+        import gl_event_flags
+        out["event_flags"] = gl_event_flags.annotate_pool_events(
+            all_symbols, DATA_DIR, as_of_date=expected_date
+        )
+    except Exception:
+        out["event_flags"] = {
+            "status": "unavailable",
+            "as_of_date": expected_date,
+            "unlock_source": None,
+            "earnings_source": None,
+            "flagged_count": 0,
+            "flags": {},
+        }
+
     print(json.dumps(out, ensure_ascii=False))
 
 if __name__ == '__main__':

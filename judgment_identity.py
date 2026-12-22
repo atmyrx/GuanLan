@@ -97,6 +97,14 @@ def select_judgments(rows):
     return selected
 
 
+def is_scoreable_forecast(row):
+    """Legacy forecasts remain eligible; action rationale is evidence only."""
+    return (
+        row.get("record_kind", "directional_forecast") == "directional_forecast"
+        and row.get("timing_class", "contemporaneous") == "contemporaneous"
+    )
+
+
 def result_index(rows):
     indexed = {}
     for row in rows:
