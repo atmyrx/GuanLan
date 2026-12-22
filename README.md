@@ -1309,9 +1309,25 @@ GUANLAN_SELL_SEARCH_ENABLED=1
 
 ### 6. 将工具说明提供给 Agent
 
-将随包的 [GuanLanToolBox.txt](./GuanLanToolBox.txt) 放置到 VCPToolBox 的 `TVStxt` 目录，并根据当前宿主支持的工具箱注册方式，在需要使用 GuanLan 的 Agent 中引用。
+标准 VCPToolBox 宿主按以下三步注入工具说明（支持热重载）：
 
-具体变量映射和引用语法以所安装的 VCPToolBox 版本为准。
+1. **放置工具箱文件**：将随包的 [GuanLanToolBox.txt](./GuanLanToolBox.txt) 复制到 VCPToolBox 根目录下的 `TVStxt/GuanLanToolBox.txt`。
+2. **注册工具箱映射**：在 VCPToolBox 根目录的 `toolbox_map.json`（或通过 AdminPanel「工具箱管理」页面）中新增一条映射：
+
+   ```json
+   "VCPGuanLanToolBox": {
+     "file": "GuanLanToolBox.txt",
+     "description": "观澜 A 股智能投研工具箱，包含 GuanLan 全部命令说明与风控契约。"
+   }
+   ```
+
+3. **在 Agent 提示词中引用占位符**：在需要使用 GuanLan 的 Agent 设定文件（`Agent/<你的Agent名>.txt`）的合适位置加入：
+
+   ```text
+   {{VCPGuanLanToolBox}}
+   ```
+
+> **提示**：占位符名称须与 `toolbox_map.json` 中的键名完全一致（也可自定义别名，例如改为 `GuanLanToolBox` 并对应写成 `{{GuanLanToolBox}}`）。若启用后在系统提示词或调试日志中看到原样残留的 `{{VCPGuanLanToolBox}}`，请检查 `toolbox_map.json` 是否已保存以及 `TVStxt/GuanLanToolBox.txt` 文件名拼写是否正确。
 
 ### 7. 启动并验证
 
