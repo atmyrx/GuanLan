@@ -2758,8 +2758,33 @@ function createGuanLanRouter({ root, callTool, cache = createSingleFlightCache()
         app.use('/guanlan', serveStatic);
     }
 
+    function mountApi(app) {
+        app.all('/api/overview', wrapJson(handleOverview));
+        app.all('/api/real', wrapJson(handleReal));
+        app.all('/api/paper', wrapJson(handlePaper));
+        app.all('/api/calibration', wrapJson(handleCalibration));
+        app.all('/api/market', wrapJson(handleMarket));
+        app.all('/api/sector-rotation', wrapJson(handleSectorRotation));
+        app.all('/api/blotter', wrapJson(handleBlotter));
+        app.all('/api/health', wrapJson(handleHealth));
+        app.all('/api/research', wrapJson(handleResearch));
+        app.all('/api/swap-compare', wrapJson(handleSwapCompare));
+        app.all('/api/stock/:symbol/sizing', wrapJson(handleStockSizing));
+        app.all('/api/stock/:symbol/extra', wrapJson(handleStockExtra));
+        app.all('/api/stock/:symbol', wrapJson(handleStockDrawer));
+        app.use('/api', (req, res) => {
+            applyCors(req, res);
+            if (req.method !== 'GET') {
+                res.status(405).json({ status: 'error', reason: 'read_only_endpoint_get_only' });
+                return;
+            }
+            res.status(404).json({ status: 'error', reason: 'unknown_guanlan_api_endpoint' });
+        });
+    }
+
     return {
         mount,
+        mountApi,
         handlers: {
             handleOverview,
             handleReal,

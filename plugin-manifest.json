@@ -6,6 +6,7 @@
   "description": "GuanLan 本机 A 股投研与账本辅助：行情、选股、风控、模拟盘、成交事实登记、判断校准、卖出参考和成交后复核。盘中告警按渠道占位并登记真实送达，不向券商下单。计划确认和实盘监控接管分别受部署开关约束。清单登记项不是完整命令表。",
   "author": "观澜 & 冬竹子（翔）",
   "pluginType": "hybridservice",
+  "hasApiRoutes": true,
   "entryPoint": {
     "script": "sell_host_entry.cjs"
   },
@@ -104,7 +105,7 @@
       },
       {
         "commandIdentifier": "booking_followup_plan_confirm",
-        "description": "仅用户明确确认该份建议后调用；传原 intent 四字段、review_digest 和 JSON 布尔 confirm=true。不重填价位；定时任务不得调用。"
+        "description": "发布已落档的成交后退出计划建议（不重填价位）。双模式互斥：人类确认传原 intent 四字段、review_digest 与 confirm=true（可下调止损或放宽确认方式）；自主单向棘轮传 autonomous=true 与可选 reason_code（默认 daily_review_sync）/basis_summary，强制 hard_stop 不下移、intraday 不放宽为 close，盘中无人值守快扫禁止调用。"
       },
       {
         "commandIdentifier": "sell_check",
@@ -113,7 +114,7 @@
       },
       {
         "commandIdentifier": "sell_plan_confirm",
-        "description": "[GuanLan 确认退出计划] 仅在用户明确确认后调用。symbol 顶层六位字符串；params 传 confirm=true(JSON布尔)、position_id、expected_version(首版0)、thesis、invalidation、hard_stop、confirmation(intraday|close)，可选 domain。可附结构复核、催化复核日及目标动作，字段见 docs/sell_check_contract_v1.md。新版本只向后生效；只写退出计划，不改持仓、现金、成交或原有监控线。正式启用前返回未启用。",
+        "description": "[GuanLan 确认退出计划] symbol 顶层六位字符串；双模式互斥：人类确认传 confirm=true(JSON布尔)；自主单向棘轮传 autonomous=true(JSON布尔) + reason_code(initial_plan_sync|target_reached_trend_extend|trail_profit_lock|structure_tighten|catalyst_refresh|daily_review_sync) + 可选 basis_summary，代码层强制 hard_stop 不低于旧版/账本初始止损且禁止 intraday 放宽为 close，无实质变化幂等返回 unchanged，盘中无人值守快扫禁止调用。其余传 position_id、expected_version(首版0)、thesis、invalidation、hard_stop、confirmation(intraday|close)，可选 domain、结构复核、催化复核日及目标动作（见 docs/sell_check_contract_v1.md）。成功返回 previous_version 与 changes 差异；只写退出计划，不改持仓、现金或成交。",
         "example": "tool_name: GuanLan, command: sell_plan_confirm, symbol: 600000, params: {\"confirm\":true,\"position_id\":\"pos.real.example\",\"expected_version\":0,\"thesis\":\"仅示例\",\"invalidation\":\"仅示例\",\"hard_stop\":9.5,\"confirmation\":\"close\"}"
       },
       {
@@ -163,7 +164,7 @@
       },
       {
         "commandIdentifier": "alert_reserve",
-        "description": "[GuanLan 告警发送前占位] params.channel为email或wecom。持仓及自选告警传本轮原样delivery_events子集至events（1至32项）；推荐买点另用entry_review对象，二者互斥。entry_review严格包含symbol、valid_on、judgment_id、price、observed_at（带时区源时间，当前交易时段内且不超过120秒）、source、review_state（conditions_met或price_only）。先独立核实开市、报价与条件。仅业务reserved允许立即发送获准事件，再用alert_delivery_ack登记。入场提醒按北京时间日期、代码及渠道共用一次配额，推荐改版不重置。失败不自动重发，在途或未知须核原回执。占位不发送消息。",
+        "description": "[GuanLan 告警发送前占位] params.channel为email或wecom。持仓及自选告警传本轮原样delivery_events子集至events（1至32项）；推荐买点另用entry_review对象，二者互斥。entry_review严格包含symbol、valid_on、judgment_id、price、observed_at（带时区源时间，当前交易时段内且不超过120秒）、source、review_state（conditions_met或price_only）。先独立核实开市、报价与条件。仅业务reserved允许立即发送获准事件（回执附 recommended_first_line 与 signal_guidance 供邮件/企微首行标明信号性质），再用alert_delivery_ack登记。入场提醒按北京时间日期、代码及渠道共用一次配额，推荐改版不重置。失败不自动重发，在途或未知须核原回执。占位不发送消息。",
         "example": "tool_name: GuanLan, command: alert_reserve, params: {channel: email, events: 本轮扫描返回的事件对象数组}"
       },
       {

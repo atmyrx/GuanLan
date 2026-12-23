@@ -9,6 +9,27 @@
   const INIT_TAB = URL_PARAMS.get('tab');
   const INIT_DRAWER = URL_PARAMS.get('drawer');
 
+  const NATIVE_API = (typeof window !== 'undefined')
+    ? ((window.utilityAPI && typeof window.utilityAPI.guanlanTerminalGet === 'function')
+        ? window.utilityAPI
+        : (window.electronAPI && typeof window.electronAPI.guanlanTerminalGet === 'function')
+          ? window.electronAPI
+          : null)
+    : null;
+
+  async function rawApiGet(routeWithQuery) {
+    if (NATIVE_API) {
+      const res = await NATIVE_API.guanlanTerminalGet(routeWithQuery);
+      if (!res || !res.success) {
+        throw new Error((res && res.message) || '无法连接后端 GuanLan 插件');
+      }
+      return res.data;
+    }
+    const res = await fetch(API_BASE + routeWithQuery, { method: 'GET', cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
   const state = {
     activeTab: 'real',
     theme: localStorage.getItem('gl_theme') || 'dark',
@@ -69,18 +90,13 @@
   async function ensureDemoHeldRegex() {
     if (demoHeldRe) return demoHeldRe;
     try {
-      const r = await fetch(API_BASE + '/real', { method: 'GET', cache: 'no-store' });
-      if (r.ok) {
-        const raw = await r.json();
-        const tokens = [];
-        for (const p of (raw?.positions || [])) {
-          if (p.symbol) tokens.push(String(p.symbol).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-          if (p.name) tokens.push(String(p.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        }
-        demoHeldRe = tokens.length ? new RegExp(tokens.join('|'), 'g') : /$^/;
-      } else {
-        demoHeldRe = /$^/;
+      const raw = await rawApiGet('/real');
+      const tokens = [];
+      for (const p of (raw?.positions || [])) {
+        if (p.symbol) tokens.push(String(p.symbol).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        if (p.name) tokens.push(String(p.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
       }
+      demoHeldRe = tokens.length ? new RegExp(tokens.join('|'), 'g') : /$^/;
     } catch {
       demoHeldRe = /$^/;
     }
@@ -437,10 +453,8 @@
       return demoSwapCompare(endpoint);
     }
     const sep = endpoint.includes('?') ? '&' : '?';
-    const url = API_BASE + endpoint + (forceRefresh ? `${sep}refresh=1` : '');
-    const res = await fetch(url, { method: 'GET', cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const route = endpoint + (forceRefresh ? `${sep}refresh=1` : '');
+    const data = await rawApiGet(route);
     return IS_DEMO ? desensitizeForDemo(endpoint, data) : data;
   }
 

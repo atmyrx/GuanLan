@@ -243,3 +243,39 @@ test('all 8 readonly APIs, validation, 405 write block, and path traversal guard
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test('mountApi serves namespaced /api/* endpoints for /api/plugins/GuanLan', async () => {
+    const root = makeFixtureRoot();
+    const mockCallTool = async (args) => {
+        if (args.command === 'self_check') {
+            return { status: 'success', result: { verdict: 'MATCH', declared_version: '5.0.0', manifest_registered: 39, code_branches: 76 } };
+        }
+        return { status: 'success', result: {} };
+    };
+    const app = createMiniApp();
+    const router = createGuanLanRouter({ root, callTool: mockCallTool });
+    router.mountApi(app);
+
+    const server = await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+        const okRes = await fetch(`${base}/api/health`);
+        assert.equal(okRes.status, 200);
+        const okBody = await okRes.json();
+        assert.equal(okBody.status, 'ok');
+
+        const postRes = await fetch(`${base}/api/health`, { method: 'POST' });
+        assert.equal(postRes.status, 405);
+        const postBody = await postRes.json();
+        assert.equal(postBody.reason, 'read_only_endpoint_get_only');
+
+        const nfRes = await fetch(`${base}/api/nonexistent`);
+        assert.equal(nfRes.status, 404);
+        const nfBody = await nfRes.json();
+        assert.equal(nfBody.reason, 'unknown_guanlan_api_endpoint');
+    } finally {
+        server.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

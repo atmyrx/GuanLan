@@ -763,18 +763,22 @@ def list_review_work(root, lock, *, now, statuses=None, offset=0, limit=32):
     except (OSError, ValueError, TypeError, OverflowError, AttributeError):
         return {"status": "unavailable", "reason": "followup_status_list_unavailable"}
 
-def confirm_review_proposal(root, lock, intent, *, now, review_digest, confirmed=False):
-    """Publish one specifically approved proposal, never a caller-supplied price."""
+def confirm_review_proposal(root, lock, intent, *, now, review_digest,
+                            confirmed=False, autonomous=False,
+                            reason_code=None, basis_summary=None):
+    """Publish one specifically approved or ratchet-eligible proposal, never a caller-supplied price."""
     import re
     from sell_exit_plan import _validated, confirm_exit_plan
 
     try:
         key = work_key(intent)
-        if (confirmed is not True or key[0] != "real" or key[-1] not in _ACTIVE_WORK
+        if ((confirmed is True) == (autonomous is True)
+                or key[0] != "real" or key[-1] not in _ACTIVE_WORK
                 or type(now) not in (int, float) or not 0 <= now < 253402300799
                 or not isinstance(review_digest, str)
                 or re.fullmatch(r"[0-9a-f]{64}", review_digest) is None):
             return {"status": "rejected", "reason": "explicit_proposal_confirmation_required"}
+        effective_reason = ("daily_review_sync" if reason_code is None else reason_code) if autonomous else reason_code
         root = Path(root)
         with lock.acquire(timeout=2):
             store = RealRecoveryStore(root, _LEDGER_NAMES | {_STATE})
@@ -819,9 +823,17 @@ def confirm_review_proposal(root, lock, intent, *, now, review_digest, confirmed
             current_digest = hashlib.sha256(_canonical(basis).encode("utf-8")).hexdigest()
             if current_digest != state.get("basis_digest"):
                 return {"status": "stale", "reason": "followup_basis_changed"}
+            effective_summary = (
+                basis_summary
+                if basis_summary is not None
+                else (str(assessment.get("rationale") or "").strip()[:500] or None)
+            ) if autonomous else basis_summary
             return confirm_exit_plan(
                 root, lock, domain="real", symbol=basis["position"]["symbol"], params=proposal,
-                now=lambda: datetime.fromtimestamp(now, _CHINA), approval_ref=ref)
+                now=lambda: datetime.fromtimestamp(now, _CHINA), approval_ref=ref,
+                autonomous=(autonomous is True),
+                reason_code=effective_reason,
+                basis_summary=effective_summary)
     except Timeout:
         return {"status": "blocked", "reason": "ledger_busy"}
     except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):

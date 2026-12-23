@@ -252,6 +252,74 @@ class AlertCooldownLedgerTests(unittest.TestCase):
         self.assertNotEqual(new[0]["event_id"], old[0]["event_id"])
         self.assertEqual(new[0]["channels"]["email"], "send")
 
+    def test_signal_nature_headers_and_mixed_batch_priority(self):
+        now = datetime(2026, 12, 23, 9, 45)
+        wl_event, = ac.plan_alert_events(
+            {"code": "002142", "anomaly_types": ["放量突破MA20"], "price": 24.5},
+            {}, now=now,
+        )
+        self.assertEqual(wl_event["signal_nature"], "watchlist_technical_observation")
+        self.assertIn("非买入建议", wl_event["signal_header"])
+        wl_res = ac.reserve_delivery([wl_event], "email", is_current=lambda _: True, now=now)
+        self.assertEqual(wl_res["status"], "reserved")
+        self.assertIn("🟡", wl_res["recommended_first_line"])
+        self.assertEqual(len(wl_res["signal_guidance"]), 1)
+
+        holding = {"position_id": "pos.real.1", "risk_version": 0, "stop_loss": 10.0, "target": 12.0}
+        pos_watch, = ac.plan_alert_events(
+            {"code": "601298", "position": True, "severity": "high",
+             "price": 11.9, "anomaly_types": ["接近目标"]},
+            {}, position=holding, now=now,
+        )
+        self.assertEqual(pos_watch["signal_nature"], "position_plan_watch_review")
+        self.assertIn("🛡️", pos_watch["signal_header"])
+
+        pos_target, = ac.plan_alert_events(
+            {"code": "601298", "position": True, "severity": "critical",
+             "price": 12.1, "anomaly_types": ["触发目标"]},
+            {}, position=holding, now=now,
+        )
+        self.assertEqual(pos_target["signal_nature"], "position_target_reached_review")
+        self.assertIn("🟠", pos_target["signal_header"])
+
+        pos_stop, = ac.plan_alert_events(
+            {"code": "601298", "position": True, "severity": "critical",
+             "price": 9.9, "anomaly_types": ["触发止损"]},
+            {}, position=holding, now=now,
+        )
+        self.assertEqual(pos_stop["signal_nature"], "position_hard_stop_alert")
+        self.assertIn("🔴", pos_stop["signal_header"])
+
+        mixed = ac.reserve_delivery(
+            [wl_event, pos_watch, pos_target, pos_stop],
+            "wecom", is_current=lambda _: True, now=now,
+        )
+        self.assertEqual(mixed["status"], "reserved")
+        self.assertEqual(mixed["recommended_first_line"], pos_stop["signal_header"])
+        self.assertEqual(len(mixed["signal_guidance"]), 4)
+
+        entry_met = ac.reserve_delivery(
+            None, "email", is_current=lambda _: True, now=now,
+            entry_review={
+                "symbol": "600000", "valid_on": "2026-12-23", "judgment_id": "j.1",
+                "price": 10.2, "observed_at": "2026-12-23T09:44:30+08:00",
+                "source": "tencent", "review_state": "conditions_met",
+            },
+        )
+        self.assertEqual(entry_met["status"], "reserved")
+        self.assertIn("🎯", entry_met["recommended_first_line"])
+
+        entry_price = ac.reserve_delivery(
+            None, "wecom", is_current=lambda _: True, now=now,
+            entry_review={
+                "symbol": "600001", "valid_on": "2026-12-23", "judgment_id": "j.2",
+                "price": 10.2, "observed_at": "2026-12-23T09:44:30+08:00",
+                "source": "tencent", "review_state": "price_only",
+            },
+        )
+        self.assertEqual(entry_price["status"], "reserved")
+        self.assertIn("🟠", entry_price["recommended_first_line"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@
 允许GetTime、GuanLan、LightMemo、ToolCallRecordQuery、SmtpMailer、WeComBridge、AgentMessage、DailyNote。在已授权范围内通过公开资料检索核实交易日历、财报、公告和政策，只传公开标的及研究问题，不泄露私人账户、持仓规模和身份。禁止文件、Shell、代码及数据库工具，不现场维修插件。
 GuanLan使用command，symbol顶层六位字符串，复杂业务参数放params JSON对象，数组及布尔值使用原生类型。
 实盘归用户拍板。禁止position_add、position_increase、position_close、import_fill、account_set、account_cash_event（含balance_calibration）、risk_halt_reset、sell_evidence_record、paper_buy、paper_sell。盘后不下单、不登记实盘成交、不调账、不解除停手、不模拟成交。
-定时任务不得调用sell_plan_confirm、booking_followup_plan_confirm发布正式退出计划。只提交复核及计划建议。已明确授权的吊灯巡检、保护性止损上移与目标提醒线维护按第三节执行，不自动放宽止损。
+定时任务禁止传 confirm=true 冒充人类确认发布计划；仅当 D 日正式收盘证据齐备且满足单向棘轮护栏（new hard_stop ≥ 当前生效 hard_stop，首版 ≥ 账本 stop_loss，且不得将 intraday 放宽为 close）时，才可按第三节 D 使用 autonomous=true 调用 booking_followup_plan_confirm 或 sell_plan_confirm 自主同步退出计划并高亮旧线→新线差异；下调止损、放宽确认方式或收盘证据未齐的提案一律只提交复核建议，列入待用户确认清单。已明确授权的吊灯巡检、保护性止损上移与目标提醒线维护按第三节执行，不自动放宽止损。
 模拟盘正常决策由观澜自主负责。
 
 【二、确认日期、首批取数与异步起跑】
@@ -55,7 +55,8 @@ C. 每仓必答四问
 
 D. 价位维护与退出计划建议
 仅在已有明确授权、证据充分时使用position_update维护目标提醒价或保护性上移止损。维持原值不重复操作。写后用position_show读回，正文高亮旧值→新值、风险变化及理由。下调保护线只提建议，待用户确认。持仓参数、正式计划和实际监控版本分别核实。
-对有效待办调用booking_followup_review_submit，传原intent四字段、basis_digest和decision。活跃仓verdict=maintain/propose_revision/needs_review及rationale；只有已有有效计划时才maintain。首次或修订建议附proposal，含position_id、expected_version（首版0）、thesis、invalidation、hard_stop、confirmation（intraday或close），按真实接口附目标、结构复核和催化日期。仅recorded算写回，重放不计新增，建议按原身份读回review_digest，列入待用户确认清单。没有对应待办不伪造。
+对有效待办调用booking_followup_review_submit，传原intent四字段、basis_digest和decision。活跃仓verdict=maintain/propose_revision/needs_review及rationale；只有已有有效计划时才maintain。首次或修订建议附proposal，含position_id、expected_version（首版0）、thesis、invalidation、hard_stop、confirmation（intraday或close），按真实接口附目标、结构复核和催化日期。仅recorded算写回，重放不计新增。
+【退出计划单向棘轮自主同步】严禁在定时任务传 confirm=true。对 D 日正式收盘证据齐备的活跃仓：① 若已有 recorded 复核建议且满足 hard_stop 不下移、首版不低于账本 stop_loss、不将 intraday 放宽为 close，可调用 booking_followup_plan_confirm（传原四字段、review_digest、autonomous=true 及可选 reason_code，默认 daily_review_sync）发布；② 若无对应待办但收盘复核结论确需棘轮更新（如到价延续观察、上移保护止损、结构位收紧或更新催化日期），可调用 sell_plan_confirm（传 autonomous=true、合规 reason_code、basis_summary 与完整字段，不传 confirm）。必须据真实回执在第二栏与末尾系统备注高亮「[退出计划棘轮更新 V旧→V新] 旧线 → 新线（reason_code）」供用户随时审阅叫停；凡涉及下调止损、放宽确认方式或证据未齐的提案，保留在「待用户确认事项」，不得越栏发布。没有对应待办不伪造。
 复核统计分开列示已有评判且得出结论、已有评判但结论仍为needs_review、尚无评判和历史积压。仅采集完成或任务已创建不代表已评判。用当日活跃持仓周期集合核对应有收盘复核任务，缺失任务单列。
 
 E. 成交评价与复盘

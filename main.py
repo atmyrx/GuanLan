@@ -3435,19 +3435,26 @@ def main():
             from booking_followup_store import confirm_review_proposal
 
             selector_keys = {"domain", "event_id", "position_id", "work_kind"}
+            allowed_keys = selector_keys | {"confirm", "autonomous", "review_digest", "reason_code", "basis_summary"}
+            is_confirm = isinstance(params, dict) and params.get("confirm") is True and "autonomous" not in params
+            is_auto = isinstance(params, dict) and params.get("autonomous") is True and "confirm" not in params
             if (os.environ.get("GUANLAN_BOOKING_FOLLOWUP_ENABLED") != "1"
                     or os.environ.get("GUANLAN_SELL_PLAN_ENABLED") != "1"):
                 report = {"status": "unavailable", "reason": "followup_plan_publication_not_enabled"}
             elif (not isinstance(params, dict)
-                    or set(params) != selector_keys | {"confirm", "review_digest"}
-                    or params.get("confirm") is not True
+                    or not (selector_keys | {"review_digest"} <= set(params))
+                    or not (set(params) <= allowed_keys)
+                    or not (is_confirm ^ is_auto)
                     or any(not isinstance(params[key], str) or not params[key].strip()
                            or len(params[key]) > 128 for key in selector_keys)):
                 report = {"status": "rejected", "reason": "explicit_proposal_confirmation_required"}
             else:
                 report = confirm_review_proposal(
                     PLUGIN_DIR, DATA_LOCK, {key: params[key] for key in selector_keys},
-                    now=followup_now(), review_digest=params["review_digest"], confirmed=True)
+                    now=followup_now(), review_digest=params["review_digest"],
+                    confirmed=is_confirm, autonomous=is_auto,
+                    reason_code=params.get("reason_code"),
+                    basis_summary=params.get("basis_summary"))
             out = {"status": "success", "result": report}
 
         elif action == "calibration_report":
@@ -3568,17 +3575,23 @@ def main():
             out = {"status": "success", "result": report}
 
         elif action == "sell_plan_confirm":
+            is_confirm = isinstance(params, dict) and params.get("confirm") is True and "autonomous" not in params
+            is_auto = isinstance(params, dict) and params.get("autonomous") is True and "confirm" not in params
             if os.environ.get("GUANLAN_SELL_PLAN_ENABLED") != "1":
                 report = {"status": "unavailable", "reason": "sell_plan_not_enabled"}
-            elif not isinstance(params, dict) or params.get("confirm") is not True:
+            elif not isinstance(params, dict) or not (is_confirm ^ is_auto):
                 report = {"status": "rejected", "reason": "explicit_plan_confirmation_required"}
             else:
                 from sell_exit_plan import confirm_exit_plan
                 plan_args = dict(params)
-                plan_args.pop("confirm")
+                plan_args.pop("confirm", None)
+                plan_args.pop("autonomous", None)
                 domain = plan_args.pop("domain", "real")
+                reason_code = plan_args.pop("reason_code", None)
+                basis_summary = plan_args.pop("basis_summary", None)
                 report = confirm_exit_plan(
-                    PLUGIN_DIR, DATA_LOCK, domain=domain, symbol=symbol, params=plan_args)
+                    PLUGIN_DIR, DATA_LOCK, domain=domain, symbol=symbol, params=plan_args,
+                    autonomous=is_auto, reason_code=reason_code, basis_summary=basis_summary)
             out = {"status": "success", "result": report}
 
         elif action == "sell_evidence_record":

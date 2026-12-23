@@ -244,6 +244,102 @@ class BookingFollowupStoreTests(unittest.TestCase):
         self.assertEqual(self.claim(), {"status": "blocked", "reason": "ledger_recovery_required"})
         self.assertFalse((self.root / "real_booking_followup_state.json").exists())
 
+    def test_autonomous_followup_proposal_respects_ratchet_and_mutual_exclusion(self):
+        from sell_exit_plan import confirm_exit_plan
+        confirm_exit_plan(
+            self.root, self.lock, domain="real", symbol="600000",
+            params={
+                "position_id": self.intent["position_id"], "expected_version": 0,
+                "thesis": "v1 thesis", "invalidation": "v1 invalidation",
+                "hard_stop": 9.5, "confirmation": "intraday",
+            },
+            now=lambda: datetime.fromtimestamp(_NOW - 10, timezone.utc),
+        )
+        claimed = self.claim()
+        advance(
+            self.root, self.lock, self.intent, now=_NOW + 1,
+            lease_token=claimed["state"]["lease_token"], outcome="evidence_ready",
+            evidence={"source": "synthetic evidence"},
+        )
+        materials = read_for_review(self.root, self.lock, self.intent, now=_NOW + 2)
+        decision = {
+            "verdict": "propose_revision", "rationale": "raise trailing stop after rally",
+            "proposal": {
+                "position_id": self.intent["position_id"], "expected_version": 1,
+                "thesis": "v2 thesis", "invalidation": "v2 invalidation",
+                "hard_stop": 9.8, "confirmation": "intraday",
+            },
+        }
+        submit_review(
+            self.root, self.lock, self.intent, now=_NOW + 3,
+            basis_digest=materials["basis_digest"], decision=decision,
+        )
+        readback = read_for_review(self.root, self.lock, self.intent, now=_NOW + 4)
+        both = confirm_review_proposal(
+            self.root, self.lock, self.intent, now=_NOW + 5,
+            review_digest=readback["review_digest"], confirmed=True, autonomous=True,
+        )
+        self.assertEqual(both["status"], "rejected")
+        auto = confirm_review_proposal(
+            self.root, self.lock, self.intent, now=_NOW + 5,
+            review_digest=readback["review_digest"], autonomous=True,
+        )
+        self.assertEqual(auto["status"], "confirmed", auto)
+        self.assertEqual(auto["plan"]["version"], 2)
+        self.assertEqual(auto["plan"]["revision_mode"], "autonomous_ratchet")
+        self.assertEqual(auto["plan"]["reason_code"], "daily_review_sync")
+        self.assertEqual(auto["plan"]["basis_summary"], "raise trailing stop after rally")
+        replay = confirm_review_proposal(
+            self.root, self.lock, self.intent, now=_NOW + 6,
+            review_digest=readback["review_digest"], autonomous=True,
+        )
+        self.assertTrue(replay["replayed"])
+
+    def test_autonomous_followup_rejects_lowering_stop_but_human_can_confirm(self):
+        from sell_exit_plan import confirm_exit_plan
+        confirm_exit_plan(
+            self.root, self.lock, domain="real", symbol="600000",
+            params={
+                "position_id": self.intent["position_id"], "expected_version": 0,
+                "thesis": "v1 thesis", "invalidation": "v1 invalidation",
+                "hard_stop": 9.5, "confirmation": "intraday",
+            },
+            now=lambda: datetime.fromtimestamp(_NOW - 10, timezone.utc),
+        )
+        claimed = self.claim()
+        advance(
+            self.root, self.lock, self.intent, now=_NOW + 1,
+            lease_token=claimed["state"]["lease_token"], outcome="evidence_ready",
+            evidence={"source": "synthetic evidence"},
+        )
+        materials = read_for_review(self.root, self.lock, self.intent, now=_NOW + 2)
+        decision = {
+            "verdict": "propose_revision", "rationale": "human-approved lower stop",
+            "proposal": {
+                "position_id": self.intent["position_id"], "expected_version": 1,
+                "thesis": "v2 thesis", "invalidation": "v2 invalidation",
+                "hard_stop": 9.2, "confirmation": "intraday",
+            },
+        }
+        submit_review(
+            self.root, self.lock, self.intent, now=_NOW + 3,
+            basis_digest=materials["basis_digest"], decision=decision,
+        )
+        readback = read_for_review(self.root, self.lock, self.intent, now=_NOW + 4)
+        denied = confirm_review_proposal(
+            self.root, self.lock, self.intent, now=_NOW + 5,
+            review_digest=readback["review_digest"], autonomous=True,
+        )
+        self.assertEqual(denied["status"], "rejected")
+        self.assertEqual(denied["reason"], "autonomous_hard_stop_lowering_forbidden")
+        allowed = confirm_review_proposal(
+            self.root, self.lock, self.intent, now=_NOW + 6,
+            review_digest=readback["review_digest"], confirmed=True,
+        )
+        self.assertEqual(allowed["status"], "confirmed")
+        self.assertEqual(allowed["plan"]["revision_mode"], "human_confirmed")
+        self.assertEqual(allowed["plan"]["hard_stop"], 9.2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,61 @@ def _channel_decision(event, channel, ledger, now):
     return "cooldown"
 
 
+def classify_signal_nature(event):
+    """Return deterministic signal nature badge & first-line header for alerts."""
+    domain = event.get("domain")
+    kind = event.get("kind")
+    severity = event.get("severity")
+    if domain == "watchlist":
+        return {
+            "priority": 4,
+            "signal_nature": "watchlist_technical_observation",
+            "signal_header": "🟡 信号性质：自选技术异动观察（非买入建议）",
+            "signal_note": "仅提示自选股盘中技术或资金异动供关注，未经结构化选股与买点复核，不构成建仓建议。",
+        }
+    if domain == "entry":
+        if event.get("review_state") == "conditions_met":
+            return {
+                "priority": 2,
+                "signal_nature": "structured_entry_conditions_met",
+                "signal_header": "🎯 信号性质：结构化推荐买点提醒（已入参考区间且盘中条件满足，执行权归用户）",
+                "signal_note": "今日有效结构化推荐进入参考入场区间且盘中可核条件已满足，请结合仓位与盘口自主决定是否下单。",
+            }
+        return {
+            "priority": 3,
+            "signal_nature": "structured_entry_price_only",
+            "signal_header": "🟠 信号性质：候选价格入区观察（尚有待盘后确认条件，暂非正式买点）",
+            "signal_note": "仅价格进入参考区间，仍有必要条件须盘后确认，请勿当作已满足全部条件的正式买入指令。",
+        }
+    if domain == "position":
+        if severity == "critical" and kind in ("触发止损", "触及计划止损线（待核价）"):
+            return {
+                "priority": 0,
+                "signal_nature": "position_hard_stop_alert",
+                "signal_header": "🔴 信号性质：实盘持仓硬止损风控告警（请核价执行纪律，非自动下单）",
+                "signal_note": "实盘持仓触及生效硬止损保护线，请结合实时盘口核价处置；插件不自动下单。",
+            }
+        if severity == "critical" and kind == "触发目标":
+            return {
+                "priority": 1,
+                "signal_nature": "position_target_reached_review",
+                "signal_header": "🟠 信号性质：实盘持仓目标位触发复核（非自动清仓指令）",
+                "signal_note": "实盘持仓触及目标参考线，请按生效退出计划复核分批兑现或上移保护线；插件不自动下单。",
+            }
+        return {
+            "priority": 2,
+            "signal_nature": "position_plan_watch_review",
+            "signal_header": "🛡️ 信号性质：实盘持仓监控与计划复核（预警/待确认，非立即买卖指令）",
+            "signal_note": "实盘持仓接近关键线位、待收盘确认或监控缺口提醒，请区分盘中预警与正式触发；插件不自动下单。",
+        }
+    return {
+        "priority": 5,
+        "signal_nature": "generic_market_observation",
+        "signal_header": "🟡 信号性质：行情异动观察（非买卖指令）",
+        "signal_note": "请核实完整行情与计划后再作判断。",
+    }
+
+
 def plan_alert_events(alert, ledger, *, position=None, monitoring=None, now=None):
     """Return per-channel decisions; a scan does not reserve or send anything."""
     now = alert_now(now)
@@ -287,6 +342,9 @@ def plan_alert_events(alert, ledger, *, position=None, monitoring=None, now=None
         event["event_id"] = event_identity(domain, event["symbol"], kind, severity, scope)
         event["channels"] = {
             channel: _channel_decision(event, channel, ledger, now) for channel in CHANNELS}
+        signal_info = classify_signal_nature(event)
+        event["signal_nature"] = signal_info["signal_nature"]
+        event["signal_header"] = signal_info["signal_header"]
         events.append(event)
     return events
 
@@ -434,9 +492,26 @@ def reserve_delivery(events, channel, *, is_current, now=None, entry_review=None
                 "event": candidates[key], "attempt_id": attempt_id,
                 "delivery_status": "sending", "reserved_at": commit_clock.isoformat()}
         write_alert_cooldowns(ledger)
+        guidance_items = []
+        best_info = None
+        for key in chosen:
+            candidate = candidates[key]
+            info = classify_signal_nature(candidate)
+            if best_info is None or info["priority"] < best_info["priority"]:
+                best_info = info
+            guidance_items.append({
+                "event_id": key,
+                "symbol": candidate["symbol"],
+                "kind": candidate["kind"],
+                "signal_nature": info["signal_nature"],
+                "signal_header": info["signal_header"],
+                "signal_note": info["signal_note"],
+            })
         return {"status": "reserved", "attempt_id": attempt_id, "channel": channel,
                 "event_ids": chosen, "decisions": decisions,
                 "pending_attempts": pending_attempts,
+                "recommended_first_line": best_info["signal_header"],
+                "signal_guidance": guidance_items,
                 **({"archived_unknown_attempts": previous_unknown}
                    if previous_unknown else {})}
 

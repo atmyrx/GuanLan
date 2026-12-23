@@ -66,18 +66,32 @@ async function processToolCall(args, context) {
 let uiRouter;
 let localUi;
 
+function ensureUiRouter() {
+    if (!uiRouter) {
+        uiRouter = createGuanLanRouter({
+            root: __dirname,
+            callTool: (args) => processToolCall(args, {}),
+        });
+    }
+    return uiRouter;
+}
+
+function registerApiRoutes(pluginRouter, config, projectBasePath) {
+    void config;
+    void projectBasePath;
+    if (pluginRouter && typeof pluginRouter.all === 'function') {
+        ensureUiRouter().mountApi(pluginRouter);
+    }
+}
+
 function registerRoutes(app, adminApiRouter, config, projectBasePath) {
     // 必须保留 4 个形参：Plugin.js 依赖 registerRoutes.length >= 4 传入受官方 adminAuth 保护的 adminApiRouter
     // 安全收口：仅挂载受 adminAuth 保护的 adminApiRouter，不再挂到未鉴权的顶层 app
     void app;
     void config;
     void projectBasePath;
-    uiRouter = createGuanLanRouter({
-        root: __dirname,
-        callTool: (args) => processToolCall(args, {}),
-    });
     if (adminApiRouter && typeof adminApiRouter.get === 'function') {
-        uiRouter.mount(adminApiRouter);
+        ensureUiRouter().mount(adminApiRouter);
     }
 }
 
@@ -90,4 +104,4 @@ function shutdown() {
     localUi = undefined;
 }
 
-module.exports = { initialize, processToolCall, registerRoutes, shutdown };
+module.exports = { initialize, processToolCall, registerApiRoutes, registerRoutes, shutdown };
