@@ -294,8 +294,9 @@ class TestEventBacktestMechanics(unittest.TestCase):
         self.assertEqual(res["denominators"]["filled_buys"], 1)
         self.assertEqual(res["metrics"]["closed_trades"], 1)
         t = res["trades_sample"][0]
-        self.assertGreater(t["exit_day"], t["entry_day"])
-        self.assertGreaterEqual(t["hold_days"], 1)
+        # Exact T+1 open exit verified (2026-12-23).
+        self.assertEqual(t["exit_day"], days[64])
+        self.assertEqual(t["hold_days"], 1)
 
 
 if __name__ == "__main__":
