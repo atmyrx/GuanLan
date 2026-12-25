@@ -17,8 +17,12 @@ class TestV3Batch9UiShowcase(unittest.TestCase):
         app_js = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
 
         self.assertIn('id="v3-showcase-style"', html)
-        self.assertIn('app.js?v=20261221b12', html)
+        self.assertIn('app.js?v=20261226b28', html)
         self.assertIn('data-tab="research"', html)
+        self.assertIn('买卖策略与实证', html)
+        self.assertIn('id="real-execution-playbook-card"', html)
+        self.assertIn('id="paper-execution-board-card"', html)
+        self.assertIn('id="strategy-playbook-card"', html)
 
         required_ids = [
             "real-cockpit-bar",

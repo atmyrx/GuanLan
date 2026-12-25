@@ -304,8 +304,9 @@ class TestBatch11PoolShowAndAlignment(unittest.TestCase):
     def test_daily_pack_registered_in_manifest_main_and_toolbox(self):
         manifest = json.loads((PLUGIN_DIR / "plugin-manifest.json").read_text(encoding="utf-8"))
         cmds = [c["commandIdentifier"] for c in manifest["capabilities"]["invocationCommands"]]
-        self.assertEqual(len(cmds), 39)
+        self.assertEqual(len(cmds), 45)
         self.assertIn("daily_pack", cmds)
+        self.assertIn("catalyst_review", cmds)
 
         main_src = (PLUGIN_DIR / "main.py").read_text(encoding="utf-8")
         self.assertIn('elif action == "daily_pack":', main_src)

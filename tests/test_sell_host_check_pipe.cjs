@@ -80,7 +80,7 @@ function fixture(t) {
 
 test('confirm an exit plan through the command and read it back in one sell check', async t => {
     const f = fixture(t);
-    for (const name of ['main.py', 'gl_config.py', 'sell_exit_plan.py']) {
+    for (const name of ['main.py', 'gl_config.py', 'gl_catalyst_review.py', 'sell_exit_plan.py']) {
         fs.copyFileSync(path.join(source, name), path.join(f.root, name));
     }
     fs.unlinkSync(path.join(f.root, 'real_exit_plans.jsonl'));

@@ -91,31 +91,50 @@ class TestBlindEvalE01E02(unittest.TestCase):
             self.assertEqual(blocked["status"], "rejected")
             self.assertEqual(blocked["reason"], "first_judgment_required_before_reveal")
 
-            # 4. Record immutable phase I
+            # 4. Record immutable phase I (within pre-open deadline)
             j1 = be.record_first_judgment(
                 root, opportunity_id="op_1", request_id="req_i_1",
                 action="veto", thesis="high valuation", counterevidence="strong brand",
                 falsifier="margin expands >2pp",
+                evaluated_at="2026-11-01T21:30:00+08:00",
             )
             self.assertEqual(j1["status"], "recorded")
             j_dup = be.record_first_judgment(
                 root, opportunity_id="op_1", request_id="req_i_other",
                 action="include", thesis="overwrite attempt", counterevidence="none", falsifier="none",
+                evaluated_at="2026-11-01T21:35:00+08:00",
             )
             self.assertEqual(j_dup["status"], "rejected")
             self.assertEqual(j_dup["reason"], "first_judgment_immutable")
 
-            # 5. I2 keeps Q sealed; H reveals Q
+            # 5. Branch H blocked until Q baseline explicitly revealed; I2 keeps Q sealed
+            h_early = be.reveal_and_record_comparison(
+                root, opportunity_id="op_1", request_id="req_h_early",
+                branch="H", action="veto", thesis="skipping reveal_q",
+                evaluated_at="2026-11-01T21:40:00+08:00",
+            )
+            self.assertEqual(h_early["status"], "rejected")
+            self.assertEqual(h_early["reason"], "baseline_not_revealed_yet")
+
             i2 = be.reveal_and_record_comparison(
                 root, opportunity_id="op_1", request_id="req_i2_1",
                 branch="I2", action="veto", thesis="second blind look",
+                evaluated_at="2026-11-01T21:42:00+08:00",
             )
             self.assertEqual(i2["status"], "recorded")
             self.assertNotIn("q_baseline", i2)
 
+            rq = be.reveal_q_baseline(
+                root, opportunity_id="op_1", request_id="req_rq_1",
+                evaluated_at="2026-11-01T21:45:00+08:00",
+            )
+            self.assertEqual(rq["status"], "revealed")
+            self.assertEqual(rq["q_baseline"]["action"], "include")
+
             h = be.reveal_and_record_comparison(
                 root, opportunity_id="op_1", request_id="req_h_ok",
                 branch="H", action="veto", thesis="confirm veto after reveal",
+                evaluated_at="2026-11-01T21:50:00+08:00",
             )
             self.assertEqual(h["status"], "recorded")
             self.assertEqual(h["q_baseline"]["action"], "include")
@@ -140,10 +159,16 @@ class TestBlindEvalE01E02(unittest.TestCase):
                 be.record_first_judgment(
                     root, opportunity_id=oid, request_id=f"i_{oid}",
                     action=h_act, thesis="t", counterevidence="c", falsifier="f",
+                    evaluated_at="2026-11-01T21:30:00+08:00",
+                )
+                be.reveal_q_baseline(
+                    root, opportunity_id=oid, request_id=f"rq_{oid}",
+                    evaluated_at="2026-11-01T21:40:00+08:00",
                 )
                 be.reveal_and_record_comparison(
                     root, opportunity_id=oid, request_id=f"h_{oid}",
                     branch="H", action=h_act, thesis="confirm",
+                    evaluated_at="2026-11-01T21:50:00+08:00",
                 )
                 be._append_event(root, {
                     "phase": "OUTCOME",

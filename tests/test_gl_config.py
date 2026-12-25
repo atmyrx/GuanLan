@@ -55,8 +55,8 @@ class ConfigTests(unittest.TestCase):
             result = cfg.read_diary_config(plugin, {})
             self.assertEqual(result["agent"], "观澜")
             self.assertEqual(result["model_version"], "glm-5.3")
-            self.assertEqual(result["diary_dir"],
-                             Path(tmp).resolve() / "dailynote" / "观澜")
+            # GL-DIARY-DECOUPLE: no implicit fallback to external DailyNote directory
+            self.assertIsNone(result["diary_dir"])
 
     def test_diary_absolute_override(self):
         with tempfile.TemporaryDirectory() as tmp:

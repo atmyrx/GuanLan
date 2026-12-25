@@ -176,7 +176,7 @@ async function child() {
         const workerDir = path.join(process.cwd(), 'synthetic-guanlan');
         fs.mkdirSync(workerDir);
         for (const name of [
-            'main.py', 'gl_config.py', 'real_ledger.py', 'ledger_batch.py',
+            'main.py', 'gl_config.py', 'gl_catalyst_review.py', 'gl_paper_todo.py', 'gl_pulse_watch.py', 'gl_exit_lifecycle.py', 'gl_exit_policy.py', 'gl_exit_quality.py', 'real_ledger.py', 'ledger_batch.py',
             'ledger_recovery.py', 'ledger_io.py', 'paper_trading.py', 'weekly_baseline.py', 'plugin-manifest.json',
         ]) {
             fs.copyFileSync(path.join(source, name), path.join(workerDir, name));
@@ -240,8 +240,8 @@ async function child() {
             'sell_host_event_flow.cjs', 'sell_host_search.cjs',
             'sell_host_search_reply.cjs', 'sell_host_evidence_inspector.cjs',
             'sell_host_event_cache.cjs',
-            'booking_followup_runner.cjs', 'followup_scheduler.cjs', 'booking_followup_evidence.cjs',
-            'ui_routes.cjs',
+            'booking_followup_runner.cjs', 'followup_scheduler.cjs', 'catalyst_scheduler.cjs', 'pulse_engine.cjs', 'booking_followup_evidence.cjs',
+            'routine_scheduler.cjs', 'studio_store.cjs', 'ui_routes.cjs',
         ]) {
             fs.copyFileSync(path.join(source, name), path.join(discoveryDir, name));
         }
